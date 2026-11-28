@@ -4,6 +4,10 @@
 
 ### Fixed
 
+- **With phpredis, the Redis stream store lost an event without any sign when Redis rejected or failed its `XADD`.** phpredis returns `false` and does not throw. `RedisStreamStore::append()` now throws, with the Redis error text. With `streaming.errors.store_fatal` off (the default) you get the `Non-fatal stream store write failed` warning; with it on, the run fails.
+- **The Redis stream store works with predis.** Every append failed with `Array to string conversion`, and blocking reads (`streaming.sse.use_blocking_reads`) did not work: predis takes the `XADD` and `XREAD` arguments in another order, and does not add the connection's key prefix to `XREAD`. A blocking read on a predis cluster connection is not supported.
+- **On MySQL and PostgreSQL, an error message or skip reason with invalid UTF-8 no longer stops a run from ending.** The database refused the text, so the `UPDATE` that ends the run failed. The bad bytes are now replaced before they are stored.
+- **A queued resume that pauses again keeps its old interrupt `resolved` when the handler's `resolved()` throws.** The error is passed to `report()`, as in a sync resume. Before, the answered interrupt went back to `pending`, `failed()` was called, and the job failed.
 - **A queued job whose run fails is recorded as a failed job, also when it has tries left.** The retry found the run ended and succeeded, so no failed job was stored. `ExecuteGraphJob`, `ResumeExecutionJob` and `ContinueExecutionJob` now fail through `$this->fail()` when the run is stored as `completed` or `failed`. The exception is a `ContinueExecutionJob` with a resume payload whose run failed and was not ended by an expiry or a skip: its retry reopens the run, so the worker's tries apply. A job whose error leaves the run open is retried as before.
 - **A `GraphExecutionStarted` listener that throws in a non-streaming run no longer leaves the run `running`.** The run is stored as `failed`, `GraphExecutionFailed` fires once, and the caller gets the listener error. A sync run stayed `running` for good, and the retry of a queued job ran the graph again.
 - **Stale sync rows no longer use `--limit` slots in `agenticgraph:executions:expire`.** The command expires only async runs, but it took sync rows as candidates and then skipped them. Enough old stuck sync rows could stop all expiry.
@@ -20,7 +24,18 @@
   - Slow work, such as mail or HTTP calls, delays the response.
   - Inside your own database transaction, the handler's writes can roll back.
   - If your controller already handles the resume error, you can now notify twice.
-- **An error from the handler in a sync resume does not reach the caller.** After a failed resume the caller gets the run's error. After a successful resume the caller gets the handle, and a `resolved()` error is passed to `report()`. A queued resume whose `resolved()` throws behaves as before.
+- **An error from the handler in a sync resume does not reach the caller.** After a failed resume the caller gets the run's error. After a successful resume the caller gets the handle, and a `resolved()` error is passed to `report()`. A queued resume that completed the run and whose `resolved()` throws behaves as before: the job fails.
+- **A failed Redis append now throws.** With `streaming.errors.store_fatal` on, a run that lost events silently before now fails.
+
+### End marker (needs a migration)
+
+A new migration adds `end_pending_at`, `end_claim` and `end_pending` to `agenticgraph_executions`. The `UPDATE` that ends a run also stores what is left to do: its stream frames and its run end event. A normal run end costs one more `UPDATE`. **Nothing replays what is left yet.** Until you migrate, run ends behave as in 0.4.x. Publish the migrations, migrate, then restart every queue worker, Horizon, Octane and schedule worker, also after a rollback: each process checks for the columns once.
+
+After you migrate:
+
+- **A run end event is claimed just before it is dispatched.** It is not dispatched when another process owns the end, when the run was reopened, or when the claim query fails. A failed claim query is passed to `report()`, and the run keeps its status. `InterruptExpired` is held back with its run's `GraphExecutionFailed`.
+- **A job's `failed()` writes the end frames of an ended run only when its process owns the end, or the owner's lease has expired.** It fires no event for that run. When it writes them late, it does not repeat a stored `graph_failed`, and it applies the run's event type filter to it.
+- The process that ends a run owns it for `execution.end_repair_grace` seconds (`AGENTICGRAPH_EXECUTION_END_REPAIR_GRACE`, default 60, minimum 10) and renews that lease during slow writes. A process that lost it writes no more end frames and fires no event.
 
 ### Known limitations
 

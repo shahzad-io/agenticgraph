@@ -56,6 +56,10 @@ return [
         'queued_timeout' => env('AGENTICGRAPH_EXECUTION_QUEUED_TIMEOUT', 300), // seconds
         'stale_grace' => env('AGENTICGRAPH_EXECUTION_STALE_GRACE', 60), // seconds
         'stale_running_after' => env('AGENTICGRAPH_EXECUTION_STALE_RUNNING_AFTER', 900), // seconds, used when timeout is 0
+        // The end marker (needs the 0.5.0 migration): how long, in seconds, the process that ends a run owns its stream
+        // frames and run end event before another one may take them over. Keep it more than twice the slowest stream store
+        // or broadcast call. Minimum 10.
+        'end_repair_grace' => env('AGENTICGRAPH_EXECUTION_END_REPAIR_GRACE', 60), // seconds
         // agenticgraph:executions:prune (schedule it) deletes completed and failed runs older than this many days, with
         // their stream events, interrupts, batch results and checkpoints. Null or 0, the default, is off.
         'retention_days' => env('AGENTICGRAPH_EXECUTION_RETENTION_DAYS'),

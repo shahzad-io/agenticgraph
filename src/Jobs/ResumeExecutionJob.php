@@ -120,9 +120,14 @@ class ResumeExecutionJob implements ShouldBeUnique, ShouldQueue
                 fn () => ExecutionRepository::asQueuedRun($executionId, $resume),
             );
 
-            $this->resolveWithInput($interrupt, $resolution, $metadata); // The run paused again, with no end event.
+            $this->resolveWithInput($interrupt, $resolution, $metadata); // Already done when the run completed.
             $handlerTold = true;
-            $this->resolveInterruptHandler()?->resolved($interrupt, $resolution);
+            if ($completed) {
+                $this->resolveInterruptHandler()?->resolved($interrupt, $resolution);
+            } else {
+                // The run paused again: it is still open, so a handler error must not undo this resume.
+                $this->tellHandlerResolved($interrupt, $this->humanInput);
+            }
         } catch (ExecutionEndedException) {
             // The execution ended elsewhere (for example expired) while this worker ran it: nothing to write or retry.
             Log::info('AgenticGraph: worker stopped, execution already ended', ['interrupt_id' => $this->interruptId]);

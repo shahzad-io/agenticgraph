@@ -270,7 +270,7 @@ class ExecutionCoordinator
 
             $duration = microtime(true) - $start;
             if (! $interrupted && ! $state->hasInterrupt()) {
-                if (! $this->repo->completed($executionId, State::toStoragePayload($state), $duration)) {
+                if (! ExecutionRepository::withEndMarker($executionId, RunEndMarker::replay($traceContext->getRootSpanId()), fn () => $this->repo->completed($executionId, State::toStoragePayload($state), $duration))) {
                     throw new ExecutionEndedException($executionId); // Ended elsewhere, for example expired.
                 }
                 $completedAt = \DateTimeImmutable::createFromFormat('U.u', sprintf('%.6F', microtime(true))) ?: new \DateTimeImmutable;
@@ -281,7 +281,7 @@ class ExecutionCoordinator
         } catch (\Throwable $e) {
             $failure = $e;
             // An execution that ended elsewhere keeps the status and events it already has.
-            if ($e instanceof ExecutionEndedException || (! $this->repo->failed($executionId, $e->getMessage()) && ($this->repo->hasEnded($executionId) || $this->repo->isDeletedQueuedRun($executionId)))) {
+            if ($e instanceof ExecutionEndedException || (! ExecutionRepository::withEndMarker($executionId, RunEndMarker::replay($traceContext->getRootSpanId(), $e), fn () => $this->repo->failed($executionId, $e->getMessage())) && ($this->repo->hasEnded($executionId) || $this->repo->isDeletedQueuedRun($executionId)))) {
                 throw $e instanceof ExecutionEndedException ? $e : new ExecutionEndedException($executionId, $e);
             }
 
@@ -693,7 +693,7 @@ class ExecutionCoordinator
             if (! $interrupted && ! $state->hasInterrupt()) {
                 $segmentEnd = microtime(true);
                 $duration = $segmentEnd - $segmentStart;
-                if (! $this->repo->completed($executionId, State::toStoragePayload($state), $duration)) {
+                if (! ExecutionRepository::withEndMarker($executionId, RunEndMarker::replay($traceContext->getRootSpanId()), fn () => $this->repo->completed($executionId, State::toStoragePayload($state), $duration))) {
                     throw new ExecutionEndedException($executionId); // Ended elsewhere, for example expired.
                 }
                 $completionError = RunEndEvent::fire(new GraphExecutionCompleted($executionId, $graph->name, $state, TraceTime::fromMicrotime($segmentEnd), $duration, [], $traceContext->getRootSpanId()), $this->events);
@@ -703,7 +703,7 @@ class ExecutionCoordinator
         } catch (\Throwable $e) {
             $failure = $e;
             // An execution that ended elsewhere keeps the status and events it already has.
-            if ($e instanceof ExecutionEndedException || (! $this->repo->failed($executionId, $e->getMessage()) && ($this->repo->hasEnded($executionId) || $this->repo->isDeletedQueuedRun($executionId)))) {
+            if ($e instanceof ExecutionEndedException || (! ExecutionRepository::withEndMarker($executionId, RunEndMarker::replay($traceContext->getRootSpanId(), $e), fn () => $this->repo->failed($executionId, $e->getMessage())) && ($this->repo->hasEnded($executionId) || $this->repo->isDeletedQueuedRun($executionId)))) {
                 throw $e instanceof ExecutionEndedException ? $e : new ExecutionEndedException($executionId, $e);
             }
 

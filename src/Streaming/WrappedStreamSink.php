@@ -7,6 +7,7 @@ namespace Shahzad\AgenticGraph\Streaming;
 use Illuminate\Support\Facades\Log;
 use Shahzad\AgenticGraph\Exceptions\ExecutionEndedException;
 use Shahzad\AgenticGraph\Execution\ExecutionRepository;
+use Shahzad\AgenticGraph\Execution\RunEndMarker;
 use Shahzad\AgenticGraph\Streaming\Contracts\StreamEvent;
 use Shahzad\AgenticGraph\Streaming\Contracts\StreamSinkInterface;
 use Shahzad\AgenticGraph\Streaming\Contracts\StreamStoreInterface;
@@ -50,6 +51,11 @@ final class WrappedStreamSink implements StreamSinkInterface
 
             return;
         }
+        // The frames that follow a stored end are written only while this process owns the end (RunEndMarker).
+        $endFrame = in_array($event->type(), [StreamLifecycleEventTypes::GRAPH_COMPLETE, StreamLifecycleEventTypes::GRAPH_FAILED], true);
+        if ($endFrame && ! RunEndMarker::mayWrite($event->executionId())) {
+            return;
+        }
         $this->heartbeat($event);
         if ($this->store) {
             try {
@@ -60,6 +66,9 @@ final class WrappedStreamSink implements StreamSinkInterface
             } catch (\Throwable $e) {
                 $this->handleError($e, $event, 'store');
             }
+        }
+        if ($endFrame && ! RunEndMarker::mayWrite($event->executionId())) {
+            return;
         }
         try {
             $this->sink->emit($event);
@@ -126,12 +135,31 @@ final class WrappedStreamSink implements StreamSinkInterface
         }
         $this->closed = true;
 
-        $terminal = $this->appendStoreTerminalIfNeeded($status, $meta);
-        if ($terminal !== null && $this->emitTerminal) {
+        $terminal = $this->mayWriteEnd() ? $this->appendStoreTerminalIfNeeded($status, $meta) : null;
+        if ($terminal !== null && $this->emitTerminal && $this->mayWriteEnd()) {
             $this->sink->emit($terminal);
         }
-        $this->sink->close($status, $meta);
+        if ($this->mayWriteEnd()) {
+            $this->sink->close($status, $meta);
+        }
         $this->observer->flush();
+    }
+
+    /**
+     * True when this sink stored the execution_terminal. close() can swallow a failed store write, so the end frames
+     * count as stored only when this says so.
+     *
+     * @internal
+     */
+    public function terminalStored(): bool
+    {
+        return $this->terminalAppended;
+    }
+
+    /** @phpstan-impure */
+    private function mayWriteEnd(): bool
+    {
+        return $this->session === null || RunEndMarker::mayWrite($this->session->executionId);
     }
 
     /** The stored execution_terminal, or null when none was stored now. */

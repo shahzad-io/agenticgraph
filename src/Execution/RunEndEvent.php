@@ -45,6 +45,10 @@ final class RunEndEvent
     }
 
     /**
+     * With the end marker, the event is claimed just before it is dispatched: it is not dispatched when another process
+     * owns the end, when the run was reopened, or when the claim query fails (reported, and the marker stays).
+     * InterruptExpired is not dispatched either when its run's failure event just was not.
+     *
      * @return \Throwable|null what a listener threw; Laravel stops at the first listener that throws
      */
     public static function fire(
@@ -61,6 +65,10 @@ final class RunEndEvent
                     self::report($e);
                 }
             }
+        }
+
+        if ($event instanceof InterruptExpired ? RunEndMarker::takeWithheld($event->executionId) : ! RunEndMarker::claimEvent($event->executionId)) {
+            return null;
         }
 
         try {

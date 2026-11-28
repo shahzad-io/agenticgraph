@@ -15,6 +15,7 @@ use Shahzad\AgenticGraph\Execution\ExecutionOptions;
 use Shahzad\AgenticGraph\Execution\ExecutionRepository;
 use Shahzad\AgenticGraph\Execution\ExecutionStore;
 use Shahzad\AgenticGraph\Execution\InterruptRecord;
+use Shahzad\AgenticGraph\Execution\RunEndMarker;
 use Shahzad\AgenticGraph\Execution\StreamingMode;
 use Shahzad\AgenticGraph\Jobs\EndsFailedExecution;
 
@@ -51,6 +52,8 @@ class ExecutionsExpireCommand extends Command
         $this->queuedAfter = max(1, (int) config('agenticgraph.execution.queued_timeout', 300));
         $this->runningAfter = $this->runningThreshold();
 
+        app(ExecutionRepository::class)->hasEndMarker(); // checked before any expiry transaction
+
         $due = $this->staleQuery()
             ->orderBy('id')
             ->limit(max(1, (int) $this->option('limit')))
@@ -61,6 +64,7 @@ class ExecutionsExpireCommand extends Command
             try {
                 $announce = DB::transaction(fn (): ?\Closure => $this->expire((string) $executionId));
             } catch (\Throwable $e) {
+                RunEndMarker::forget((string) $executionId); // the marker was rolled back with the end
                 Log::error('AgenticGraph: execution expiry failed, left as is', [
                     'execution_id' => (string) $executionId,
                     'error_type' => $e::class,
@@ -159,7 +163,9 @@ class ExecutionsExpireCommand extends Command
         $rootSpanId ??= $this->interruptedRootSpanId($executionId);
 
         $error = new StaleExecutionException($executionId, $reason, $seconds);
-        if (! $this->failExpiredExecution($error, $executionId, $reason)) {
+        $hasFrames = $record->streamId !== null && $streaming !== StreamingMode::NONE;
+        $replay = RunEndMarker::replay($rootSpanId, $error, $hasFrames ? $record->streamId : null, $streaming->value, reason: $reason, staleSeconds: $seconds);
+        if (! ExecutionRepository::withEndMarker($executionId, $replay, fn () => $this->failExpiredExecution($error, $executionId, $reason))) {
             return null;
         }
 

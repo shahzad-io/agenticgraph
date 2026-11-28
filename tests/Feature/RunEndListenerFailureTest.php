@@ -1197,3 +1197,34 @@ it('reports a resolved() error and still returns the handle of a successful sync
     expect(array_column(RELHandler::$calls, 0))->toBe(['resolved']);
     Exceptions::assertReported(fn (RuntimeException $e) => $e->getMessage() === 'handler broke');
 })->with('sync resume modes');
+
+it('reports a resolved() error of a queued resume that pauses again, and leaves the old interrupt resolved', function (StreamingMode $streaming) {
+    config()->set('agenticgraph.execution.resume_tries', 3);
+    Exceptions::fake();
+    $failed = relFailedJobs();
+    AgenticGraph::register('rel-twice', GraphBuilder::create('rel-twice')
+        ->addNode('first', RELApprovalNode::class)
+        ->addNode('second', RELSecondApprovalNode::class)
+        ->addEdge('first', 'second')
+        ->setEntryPoint('first')
+        ->addExitPoint('second')
+        ->build());
+    $handle = AgenticGraph::execute('rel-twice', new State, relOptions($streaming));
+    relWork();
+    $old = InterruptRecord::query()->forExecution($handle->id())->latest('id')->firstOrFail();
+    $handle->refresh()->resume(['approved' => true]);
+    RELHandler::$resolvedThrows = true;
+
+    relWork(3);
+
+    $old->refresh();
+    $input = ['input' => ['approved' => true]];
+    expect([$old->status(), $old->getAttribute('resolution')])->toBe(['resolved', $input])
+        ->and($old->metadata())->not->toHaveKey('last_error')
+        ->and(RELHandler::$calls)->toBe([['resolved', $input]])
+        ->and($failed->getArrayCopy())->toBe([])
+        ->and(DB::table('jobs')->count())->toBe(0)
+        ->and(relRow($handle->id())->status)->toBe('interrupted')
+        ->and(InterruptRecord::query()->forExecution($handle->id())->pending()->count())->toBe(1);
+    Exceptions::assertReported(fn (RuntimeException $e) => $e->getMessage() === 'handler broke');
+})->with(['non-streaming' => StreamingMode::NONE, 'streaming' => StreamingMode::SSE]);

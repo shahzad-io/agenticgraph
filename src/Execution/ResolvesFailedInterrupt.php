@@ -7,7 +7,7 @@ namespace Shahzad\AgenticGraph\Execution;
 use Shahzad\AgenticGraph\Contracts\InterruptHandlerInterface;
 
 /**
- * How a failed resume, queued or sync, resolves its interrupt and tells the interrupt handler.
+ * How a resume, queued or sync, resolves its interrupt when it fails and tells the interrupt handler.
  *
  * @internal
  */
@@ -34,6 +34,20 @@ trait ResolvesFailedInterrupt
         $instance = is_string($handler) ? app($handler) : $handler;
 
         return $instance instanceof InterruptHandlerInterface ? $instance : null;
+    }
+
+    /** The resume succeeded, so what the handler throws is reported. */
+    private function tellHandlerResolved(?InterruptRecord $interrupt, mixed $input): void
+    {
+        if ($interrupt === null) {
+            return;
+        }
+
+        try {
+            $this->resolveInterruptHandler()?->resolved($interrupt->refresh(), ['input' => $input]);
+        } catch (\Throwable $handlerError) {
+            RunEndEvent::report($handlerError);
+        }
     }
 
     /** What the handler throws is reported: the caller throws the run's own error. */

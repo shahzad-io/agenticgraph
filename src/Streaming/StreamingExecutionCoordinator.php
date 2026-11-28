@@ -30,10 +30,12 @@ use Shahzad\AgenticGraph\Execution\LoopLimitExceededException;
 use Shahzad\AgenticGraph\Execution\LoopMetadata;
 use Shahzad\AgenticGraph\Execution\NodeMiddlewarePipeline;
 use Shahzad\AgenticGraph\Execution\RunEndEvent;
+use Shahzad\AgenticGraph\Execution\RunEndMarker;
 use Shahzad\AgenticGraph\Graph\Graph;
 use Shahzad\AgenticGraph\State\State;
 use Shahzad\AgenticGraph\State\StateManager;
 use Shahzad\AgenticGraph\Streaming\Contracts\StreamSinkInterface;
+use Shahzad\AgenticGraph\Streaming\Contracts\StreamStoreInterface;
 use Shahzad\AgenticGraph\Tracing\Contracts\TracerExporter;
 use Shahzad\AgenticGraph\Tracing\TraceContext;
 use Shahzad\AgenticGraph\Tracing\TraceTime;
@@ -159,7 +161,8 @@ class StreamingExecutionCoordinator implements StreamingExecutorInterface
                     $sink ?? $baseSink,
                     $session,
                     $traceContext,
-                    $executionStartTime
+                    $executionStartTime,
+                    $options
                 );
             } finally {
                 $this->contextManager->exitWithException($scope, $e);
@@ -315,7 +318,8 @@ class StreamingExecutionCoordinator implements StreamingExecutorInterface
                     $sink ?? $baseSink,
                     $session,
                     $traceContext,
-                    $setupStartTime
+                    $setupStartTime,
+                    $options
                 );
             } finally {
                 $this->contextManager->exitWithException($scope, $e);
@@ -578,7 +582,7 @@ class StreamingExecutionCoordinator implements StreamingExecutorInterface
             $duration = microtime(true) - $start;
             $completionError = null;
             if (! $interrupted) {
-                if (! $this->repo->completed($executionId, State::toStoragePayload($state), $duration)) {
+                if (! ExecutionRepository::withEndMarker($executionId, $this->endReplay($session, $options, $traceContext), fn () => $this->repo->completed($executionId, State::toStoragePayload($state), $duration))) {
                     // Ended elsewhere (for example expired): its terminal is already written.
                     throw new ExecutionEndedException($executionId);
                 }
@@ -607,6 +611,7 @@ class StreamingExecutionCoordinator implements StreamingExecutorInterface
                 } catch (\Throwable $e) {
                     $frameError ??= $e;
                 }
+                $this->confirmEndFrames($sink, $session);
 
                 // After the terminal: a slow listener (for example a trace export) must not delay the client's end event.
                 $listenerError = RunEndEvent::fire(new GraphExecutionCompleted($executionId, $graph->name, $state, $completedAt, $duration, [], $traceContext->getRootSpanId()), $this->events);
@@ -619,7 +624,7 @@ class StreamingExecutionCoordinator implements StreamingExecutorInterface
             return [new StreamHandle($session, $baseSink, $state), $completionError];
         } catch (\Throwable $e) {
             // An execution that ended elsewhere keeps the status, events and terminal it already has.
-            if ($e instanceof ExecutionEndedException || (! $this->repo->failed($executionId, $e->getMessage()) && ($this->repo->hasEnded($executionId) || $this->repo->isDeletedQueuedRun($executionId)))) {
+            if ($e instanceof ExecutionEndedException || (! ExecutionRepository::withEndMarker($executionId, $this->endReplay($session, $options, $traceContext, $e), fn () => $this->repo->failed($executionId, $e->getMessage())) && ($this->repo->hasEnded($executionId) || $this->repo->isDeletedQueuedRun($executionId)))) {
                 throw $e instanceof ExecutionEndedException ? $e : new ExecutionEndedException($executionId, $e);
             }
 
@@ -657,6 +662,36 @@ class StreamingExecutionCoordinator implements StreamingExecutorInterface
             ]);
         } catch (\Throwable) {
         }
+        $this->confirmEndFrames($sink, $session);
+    }
+
+    /** The end marker's frames are done only when the terminal is stored; a sink can swallow a failed write. */
+    private function confirmEndFrames(StreamSinkInterface $sink, StreamSession $session): void
+    {
+        $stored = $sink instanceof WrappedStreamSink
+            ? $sink->terminalStored()
+            : rescue(function () use ($session): bool {
+                $store = $this->container->make(StreamStoreInterface::class);
+
+                return RunEndMarker::endsStream(RunEndMarker::lastEvent($store, $session->streamId, $store->lastSeq($session->streamId)));
+            }, false);
+        if ($stored) {
+            RunEndMarker::framesStored($session->executionId);
+        }
+    }
+
+    /** @return array<string, mixed> the end marker's replay data of a run that ends with this stream */
+    private function endReplay(?StreamSession $session, StreamOptions $options, TraceContext $traceContext, ?\Throwable $e = null): array
+    {
+        $stored = $session !== null && $options->storeEnabled;
+
+        return RunEndMarker::replay(
+            $traceContext->getRootSpanId(),
+            $e,
+            $stored ? $session->streamId : null,
+            $options->delivery,
+            $session->seq ?? 0,
+        );
     }
 
     private function createStreamSink(StreamSession $session, StreamOptions $options): StreamSinkInterface
@@ -704,7 +739,8 @@ class StreamingExecutionCoordinator implements StreamingExecutorInterface
         ?StreamSinkInterface $sink,
         ?StreamSession $session,
         TraceContext $traceContext,
-        float $start
+        float $start,
+        StreamOptions $options
     ): void {
         if ($e instanceof ExecutionEndedException) {
             return; // The execution ended elsewhere and already has its terminal.
@@ -712,7 +748,8 @@ class StreamingExecutionCoordinator implements StreamingExecutorInterface
 
         // The row first, so a listener that throws cannot leave the run open. An execution that ended elsewhere keeps
         // the status, events and terminal it already has.
-        if (! $this->repo->failed($executionId, $e->getMessage()) && ($this->repo->hasEnded($executionId) || $this->repo->isDeletedQueuedRun($executionId))) {
+        $replay = $this->endReplay($session, $options, $traceContext, $e);
+        if (! ExecutionRepository::withEndMarker($executionId, $replay, fn () => $this->repo->failed($executionId, $e->getMessage())) && ($this->repo->hasEnded($executionId) || $this->repo->isDeletedQueuedRun($executionId))) {
             return;
         }
 

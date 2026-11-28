@@ -407,7 +407,9 @@ final class ParallelExecutionCoordinator implements ParallelExecutorInterface
      */
     private function failExecution(string $executionId, string $error, \Throwable $e, ?string $graphName, ?string $rootSpanId, ?string $batchId): void
     {
-        if (! $this->repo->failed($executionId, $error)) {
+        // Without a graph name no event is fired, so there is no end marker either.
+        $end = fn (): bool => $this->repo->failed($executionId, $error);
+        if (! ($graphName === null ? $end() : ExecutionRepository::withEndMarker($executionId, RunEndMarker::replay($rootSpanId, $e), $end))) {
             return;
         }
 

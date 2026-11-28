@@ -467,20 +467,6 @@ final class ExecutionHandle
         }
     }
 
-    /** The resume succeeded, so what the handler throws is reported and the caller still gets the handle. */
-    private function tellHandlerResolved(?InterruptRecord $interrupt, mixed $input): void
-    {
-        if ($interrupt === null) {
-            return;
-        }
-
-        try {
-            $this->resolveInterruptHandler()?->resolved($interrupt->refresh(), ['input' => $input]);
-        } catch (\Throwable $handlerError) {
-            RunEndEvent::report($handlerError);
-        }
-    }
-
     private function resumeAnchorCheckpointId(): ?string
     {
         $pending = $this->pendingInterrupt();
