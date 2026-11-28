@@ -750,6 +750,18 @@ it('does not let a throwing listener hold the --limit slot, so the next stuck ru
     ]);
 });
 
+it('does not let an older stale sync row hold the --limit slot', function (string $status) {
+    $sync = staleRun('stale-sync-slot', $status, 2000, mode: ExecutionMode::SYNC);
+    $async = staleRun('stale-async-slot', $status, 1000);
+    expect($sync['id'] < $async['id'])->toBeTrue(); // the command takes candidates in id order
+
+    Artisan::call('agenticgraph:executions:expire', ['--limit' => 1]);
+
+    expect(trim(Artisan::output()))->toBe('Expired 1 execution(s).')
+        ->and(staleStatus($async['id']))->toBe('failed')
+        ->and(staleStatus($sync['id']))->toBe($status);
+})->with(['queued', 'running']);
+
 it('keeps the stream and the row in agreement when the listener throws', function (string $store) {
     useStreamStoreDriver($store);
     Exceptions::fake();

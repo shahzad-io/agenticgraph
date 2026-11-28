@@ -134,12 +134,12 @@ trait EndsFailedExecution
     }
 
     /**
-     * For an error that left a run which is stored as completed: a retry would find the run ended and succeed, so the
-     * job is failed now, whatever its tries. The caller then throws the error.
+     * For an error that left a run which is stored as ended, completed or failed: a retry would find the run ended and
+     * succeed, so the job is failed now, whatever its tries. The caller then throws the error.
      */
-    protected function failJobOfCompletedRun(string $executionId, \Throwable $e): void
+    protected function failJobOfEndedRun(string $executionId, \Throwable $e): void
     {
-        if (rescue(fn () => app(ExecutionRepository::class)->getStatus($executionId), null, false) === 'completed') {
+        if (rescue(fn () => app(ExecutionRepository::class)->hasEnded($executionId), false, false)) {
             $this->failJob($e);
         }
     }

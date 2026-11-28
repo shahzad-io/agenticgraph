@@ -106,12 +106,15 @@ class ExecutionsExpireCommand extends Command
         $queuedCut = now()->subSeconds($this->queuedAfter);
         $runningCut = now()->subSeconds($this->runningAfter);
 
-        return DB::table('agenticgraph_executions')->where(function (Builder $query) use ($queuedCut, $runningCut): void {
-            $query->where(fn (Builder $queued) => $queued->where('status', 'queued')->where('created_at', '<=', $queuedCut))
-                ->orWhere(fn (Builder $running) => $running->where('status', 'running')
-                    ->where('started_at', '<=', $runningCut)
-                    ->where('updated_at', '<=', $runningCut));
-        });
+        // Only async runs expire. Filtered here too, so that stale sync rows take no --limit slot.
+        return DB::table('agenticgraph_executions')
+            ->where('execution_options->mode', ExecutionMode::ASYNC->value)
+            ->where(function (Builder $query) use ($queuedCut, $runningCut): void {
+                $query->where(fn (Builder $queued) => $queued->where('status', 'queued')->where('created_at', '<=', $queuedCut))
+                    ->orWhere(fn (Builder $running) => $running->where('status', 'running')
+                        ->where('started_at', '<=', $runningCut)
+                        ->where('updated_at', '<=', $runningCut));
+            });
     }
 
     /**

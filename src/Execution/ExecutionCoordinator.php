@@ -150,7 +150,6 @@ class ExecutionCoordinator
             $rootSpanId = $traceContext->getRootSpanId();
             $executionStartTime = microtime(true);
             $executionStartDt = \DateTimeImmutable::createFromFormat('U.u', sprintf('%.6F', $executionStartTime)) ?: new \DateTimeImmutable;
-            $this->events->dispatch(new GraphExecutionStarted($executionId, $graph->name, $state, $executionStartDt, $rootSpanId));
         } catch (\Throwable $e) {
             $this->contextManager->exitWithException($scope, $e);
             if ($callerTrace !== null) {
@@ -165,8 +164,13 @@ class ExecutionCoordinator
         $exitState = null;
         $failure = null;
         $completionError = null;
+        $startDispatched = false;
 
         try {
+            // The row is running now, so a start listener that throws ends the run as failed.
+            $this->events->dispatch(new GraphExecutionStarted($executionId, $graph->name, $state, $executionStartDt, $rootSpanId));
+            $startDispatched = true;
+
             while (true) {
                 $lockTimeout = (int) config('agenticgraph.lock.timeout', 10);
                 $lockBlockTimeout = (int) config('agenticgraph.lock.block_timeout', 5);
@@ -292,6 +296,10 @@ class ExecutionCoordinator
             $failure === null
                 ? $this->contextManager->exit($scope, $exitState)
                 : $this->contextManager->exitWithException($scope, $failure);
+            // A run that never got past its start leaves the caller's trace bound.
+            if (! $startDispatched && $callerTrace !== null) {
+                $this->container->instance(TraceContext::class, $callerTrace);
+            }
         }
 
         if ($completionError !== null) {

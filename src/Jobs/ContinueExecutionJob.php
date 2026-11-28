@@ -67,7 +67,7 @@ class ContinueExecutionJob implements ShouldQueue
         }
         // Deliberate crash recovery (a resume payload from a checkpoint) continues a failed run; any other job on an
         // ended execution, for example a branch that outlived an expiry, stays out.
-        $recovers = $this->resumePayload !== null && $repo->getStatus($this->executionId) === 'failed' && ! $repo->endedForGood($this->executionId);
+        $recovers = $this->recovers($repo);
         if (! $recovers && $repo->hasEnded($this->executionId)) {
             Log::info('AgenticGraph: job skipped, execution already ended', ['execution_id' => $this->executionId]);
 
@@ -149,9 +149,18 @@ class ContinueExecutionJob implements ShouldQueue
             // Ended elsewhere while this worker ran it: nothing more to write, not a failure.
             Log::info('AgenticGraph: worker stopped, execution already ended', ['execution_id' => $this->executionId]);
         } catch (\Throwable $e) {
-            $this->failJobOfCompletedRun($this->executionId, $e);
+            // Not while this job can recover the run: its retry reopens a failed run, so the worker decides.
+            if (! rescue(fn () => $this->recovers($repo), true, false)) {
+                $this->failJobOfEndedRun($this->executionId, $e);
+            }
 
             throw $e;
         }
+    }
+
+    /** True for a resume payload on a run that failed and was not ended for good. */
+    private function recovers(ExecutionRepository $repo): bool
+    {
+        return $this->resumePayload !== null && $repo->getStatus($this->executionId) === 'failed' && ! $repo->endedForGood($this->executionId);
     }
 }

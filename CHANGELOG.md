@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.5.0 - unreleased
+
+### Fixed
+
+- **A queued job whose run fails is recorded as a failed job, also when it has tries left.** The retry found the run ended and succeeded, so no failed job was stored. `ExecuteGraphJob`, `ResumeExecutionJob` and `ContinueExecutionJob` now fail through `$this->fail()` when the run is stored as `completed` or `failed`. The exception is a `ContinueExecutionJob` with a resume payload whose run failed and was not ended by an expiry or a skip: its retry reopens the run, so the worker's tries apply. A job whose error leaves the run open is retried as before.
+- **A `GraphExecutionStarted` listener that throws in a non-streaming run no longer leaves the run `running`.** The run is stored as `failed`, `GraphExecutionFailed` fires once, and the caller gets the listener error. A sync run stayed `running` for good, and the retry of a queued job ran the graph again.
+- **Stale sync rows no longer use `--limit` slots in `agenticgraph:executions:expire`.** The command expires only async runs, but it took sync rows as candidates and then skipped them. Enough old stuck sync rows could stop all expiry.
+- **A failed sync resume calls the interrupt handler's `failed()`,** by the rule of a queued resume and with the same two context keys, `error_type` and `message`. The interrupt is `resolved` as `failed` when the run ended. When the resume failed before the run started, it stays `pending` and now has `last_error`. There is no call for a completed run, an expired interrupt or `ExecutionEndedException`.
+- **A successful sync resume calls the interrupt handler's `resolved()` once,** also when the run pauses again, and when a completion listener throws.
+- **An error from the handler's `failed()` is passed to `report()` and no longer replaces the run's error.**
+
+### Behavior changes
+
+- **You may see new failed jobs.** A queued job whose run fails is now recorded as failed, also with tries left. Check your failed job alerts.
+- **A start listener error now ends a non-streaming run.** The row is `failed` and your `GraphExecutionFailed` listeners run. A queued job does not run the graph again.
+- **Your interrupt handler now runs for a sync resume, in the caller's process, often an HTTP request.** Check that this is safe:
+  - `auth()` and `request()` have values. Tenant setup that your queue middleware does may be missing.
+  - Slow work, such as mail or HTTP calls, delays the response.
+  - Inside your own database transaction, the handler's writes can roll back.
+  - If your controller already handles the resume error, you can now notify twice.
+- **An error from the handler in a sync resume does not reach the caller.** After a failed resume the caller gets the run's error. After a successful resume the caller gets the handle, and a `resolved()` error is passed to `report()`. A queued resume whose `resolved()` throws behaves as before.
+
+### Known limitations
+
+- A queued resume that fails before the run starts, with `resume_tries` above 1, records no failed job. The first attempt sets the interrupt back to `pending`, and the retry does nothing. The run has not ended, so you can resume it again.
+
 ## 0.4.3 - 2026-11-29
 
 A run-ending event listener that throws no longer hides an error, changes an ended run or leaves a worker in a bad state. No migration, config or public signature change. The run-ending events are `GraphExecutionCompleted`, `GraphExecutionFailed`, `GraphExecutionSkipped` and `InterruptExpired`.

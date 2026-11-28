@@ -143,7 +143,7 @@ class ExecuteGraphJob implements ShouldBeUnique, ShouldQueue
             // Ended elsewhere (for example expired) while this worker ran it: nothing more to write, not a failure.
             Log::info('AgenticGraph: worker stopped, execution already ended', ['execution_id' => $this->executionId]);
         } catch (\Throwable $e) {
-            $this->failJobOfCompletedRun($this->executionId, $e);
+            $this->failJobOfEndedRun($this->executionId, $e);
 
             throw $e;
         }
