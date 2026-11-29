@@ -753,9 +753,11 @@ it('does not let a throwing listener hold the --limit slot, so the next stuck ru
 });
 
 it('does not let an older stale sync row hold the --limit slot', function (string $status) {
-    $sync = staleRun('stale-sync-slot', $status, 2000, mode: ExecutionMode::SYNC);
-    $async = staleRun('stale-async-slot', $status, 1000);
-    expect($sync['id'] < $async['id'])->toBeTrue(); // the command takes candidates in id order
+    // The creation times are set here, .1 then .1001: the command takes candidates in id order.
+    $second = now()->startOfSecond();
+    $sync = $this->travelTo($second->copy()->addMicroseconds(100000), fn () => staleRun('stale-sync-slot', $status, 2000, mode: ExecutionMode::SYNC));
+    $async = $this->travelTo($second->copy()->addMicroseconds(100100), fn () => staleRun('stale-async-slot', $status, 1000));
+    expect($sync['id'] < $async['id'])->toBeTrue();
 
     Artisan::call('agenticgraph:executions:expire', ['--limit' => 1]);
 
