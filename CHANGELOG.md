@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.5.1 - unreleased
+## 0.5.1 - 2026-11-29
 
 One fix. No migration, no config change, no public signature change.
 
