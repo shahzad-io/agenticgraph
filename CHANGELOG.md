@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.5.0 - unreleased
+## 0.5.0 - 2026-11-29
 
 Run ends can be repaired, a failed queued run is recorded as a failed job, and a sync resume tells your interrupt handler. One migration, two optional config keys, one new exception class, no public signature change. The stream wire contract is unchanged. Read **Behavior changes** and **Upgrade** before you update.
 
