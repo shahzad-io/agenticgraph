@@ -1,8 +1,10 @@
 <?php
 
 use Illuminate\Bus\Batch;
+use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Database\DatabaseManager;
 use Illuminate\Database\Events\QueryExecuted;
+use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Log\Events\MessageLogged;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Artisan;
@@ -10,11 +12,13 @@ use Illuminate\Support\Facades\Bus;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Exceptions;
+use Illuminate\Support\Facades\Schema;
 use Shahzad\AgenticGraph\Contracts\StateContract;
 use Shahzad\AgenticGraph\Events\GraphExecutionCompleted;
 use Shahzad\AgenticGraph\Events\GraphExecutionFailed;
 use Shahzad\AgenticGraph\Events\GraphExecutionSkipped;
 use Shahzad\AgenticGraph\Events\InterruptExpired;
+use Shahzad\AgenticGraph\Exceptions\ExceptionSnapshot;
 use Shahzad\AgenticGraph\Exceptions\InterruptExpiredException;
 use Shahzad\AgenticGraph\Exceptions\QueuedRunSkippedException;
 use Shahzad\AgenticGraph\Exceptions\RecoveredRunEndException;
@@ -1882,4 +1886,173 @@ it('warns on every pass of an app that has not migrated, and logs the warning on
     emPass();
 
     expect(emRepairLogs($logs, 'end marker migration'))->toHaveCount(2);
+});
+
+// Queued listeners of run-ending events, with zend.exception_ignore_args=Off: the trace of an exception then holds the
+// arguments of every frame, closures too, and PHP cannot serialize a closure.
+
+/** A queued listener, as an app writes one: what it gets went through the queue payload. */
+class EmQueuedListener implements ShouldQueue
+{
+    public string $connection = 'database';
+
+    public string $queue = 'listeners';
+
+    /** @var list<object> */
+    public static array $received = [];
+
+    public function handle(object $event): void
+    {
+        self::$received[] = $event;
+    }
+}
+
+/** Throws an error whose trace surely holds a closure. */
+class EmClosureTraceNode extends EmNode
+{
+    public static string $message = 'node broke';
+
+    public function execute(StateContract $state): StateContract
+    {
+        self::$lastRun = app(ExecutionContext::class)->executionId;
+
+        throw (fn (Closure $argument): RuntimeException => new RuntimeException(self::$message, 7))(fn () => null);
+    }
+}
+
+/**
+ * Registers a sync listener, then the queued one, ends a run on $path (live, or crashed and then replayed by the repair
+ * pass), and works the listener queue.
+ *
+ * @return array{sync: list<object>, queued: list<object>, errors: list<string>}
+ */
+function emListen(string $event, string $path, bool $replayed): array
+{
+    config()->set('queue.connections.database', ['driver' => 'database', 'connection' => 'testing', 'table' => 'jobs', 'queue' => 'default', 'retry_after' => 90]);
+    config()->set('queue.failed.driver', 'null');
+    Schema::create('jobs', function (Blueprint $t) {
+        $t->id();
+        $t->string('queue')->index();
+        $t->longText('payload');
+        $t->unsignedTinyInteger('attempts');
+        $t->unsignedInteger('reserved_at')->nullable();
+        $t->unsignedInteger('available_at');
+        $t->unsignedInteger('created_at');
+    });
+    EmQueuedListener::$received = [];
+    $sync = new ArrayObject;
+    Event::listen($event, fn (object $e) => $sync[] = $e); // first: Laravel stops at the first listener that throws
+    Event::listen($event, EmQueuedListener::class);
+    $errors = new ArrayObject;
+    Event::listen(MessageLogged::class, function (MessageLogged $e) use ($errors): void {
+        if ($e->message === 'AgenticGraph: run-ending event listener failed') {
+            $errors[] = $e->context['message'];
+        }
+    });
+    Exceptions::fake();
+    Carbon::setTestNow(now()->startOfSecond());
+    $bus = Bus::getFacadeRoot();
+
+    $end = match ($path) {
+        'run failure' => function (): void {
+            emGraph('em-closure', EmClosureTraceNode::class);
+            rescue(fn () => AgenticGraph::execute('em-closure', new State, emOptions()), report: false);
+        },
+        'job failed()' => (function (): Closure {
+            $run = emQueued();
+
+            return fn () => $run['job']->failed((fn (Closure $argument) => new RuntimeException('worker gave up'))(fn () => null));
+        })(),
+        'batch failure' => (function (): Closure {
+            $run = emQueued(StreamingMode::NONE);
+            $batch = Mockery::mock(Batch::class);
+            $batch->id = 'batch-1';
+
+            return fn () => app(ParallelExecutionCoordinator::class)->handleBatchFailure($batch, $run['id'], (fn (Closure $argument) => new RuntimeException('branch broke'))(fn () => null), 'em', 'span-1');
+        })(),
+        'stale expiry' => (function (): Closure {
+            emAge(emQueued()['id']);
+
+            return fn () => Artisan::call('agenticgraph:executions:expire');
+        })(),
+        'interrupt expiry' => (function (): Closure {
+            emExpiredInterrupt(StreamingMode::SSE);
+
+            return fn () => Artisan::call('agenticgraph:interrupt:expire');
+        })(),
+    };
+    if ($replayed) {
+        emCrash($end);
+        expect($sync->count())->toBe(0);
+        emPass();
+    } else {
+        $end();
+    }
+    Bus::swap($bus); // emQueued() fakes the bus, and the worker runs a queued listener through it
+    Artisan::call('queue:work', ['connection' => 'database', '--queue' => 'listeners', '--stop-when-empty' => true, '--sleep' => 0, '--memory' => 2048]);
+
+    return ['sync' => $sync->getArrayCopy(), 'queued' => EmQueuedListener::$received, 'errors' => $errors->getArrayCopy()];
+}
+
+describe('queued listeners of run-ending events, with zend.exception_ignore_args=Off', function () {
+    beforeEach(function () {
+        $this->ignoreArgs = ini_set('zend.exception_ignore_args', '0');
+        EmClosureTraceNode::$message = 'node broke';
+    });
+    afterEach(fn () => ini_set('zend.exception_ignore_args', (string) $this->ignoreArgs));
+
+    it('gives a queued GraphExecutionFailed listener a snapshot, and a sync listener the original', function (string $path, string $class, bool $replayed) {
+        ['sync' => $sync, 'queued' => $queued, 'errors' => $errors] = emListen(GraphExecutionFailed::class, $path, $replayed);
+
+        expect($sync)->toHaveCount(1);
+        $original = $sync[0]->exception;
+        $replacedByReplay = $replayed && $original instanceof RecoveredRunEndException;
+        expect($original::class)->toBe($replayed && ! str_contains($path, 'expiry') ? RecoveredRunEndException::class : $class)
+            ->and(fn () => serialize($original))->toThrow(Exception::class, 'is not allowed') // a closure, or a PDO handle met first
+            ->and($errors)->toBe([])
+            ->and($queued)->toHaveCount(1);
+
+        $snapshot = $queued[0]->exception;
+        expect($snapshot)->toBeInstanceOf(ExceptionSnapshot::class)
+            ->and($snapshot->class)->toBe($original::class)
+            ->and($snapshot->originalClass)->toBe($replacedByReplay ? $original->originalClass : $class)
+            ->and([$snapshot->getMessage(), $snapshot->getCode(), $snapshot->getFile(), $snapshot->getLine()])
+            ->toBe([$original->getMessage(), $original->getCode(), $original->getFile(), $original->getLine()])
+            ->and($snapshot->getTrace())->toBe([])
+            ->and($snapshot->getPrevious())->toBeNull()
+            ->and([$queued[0]->executionId, $queued[0]->graphName, $queued[0]->durationMs, $queued[0]->spanId, $queued[0]->reason, $queued[0]->state->toArray()])
+            ->toBe([$sync[0]->executionId, $sync[0]->graphName, $sync[0]->durationMs, $sync[0]->spanId, $sync[0]->reason, $sync[0]->state->toArray()]);
+    })->with([
+        'run failure' => ['run failure', RuntimeException::class],
+        'job failed()' => ['job failed()', RuntimeException::class],
+        'batch failure' => ['batch failure', RuntimeException::class],
+        'stale expiry' => ['stale expiry', StaleExecutionException::class],
+        'interrupt expiry' => ['interrupt expiry', InterruptExpiredException::class],
+    ])->with(['live' => false, 'replayed' => true]);
+
+    it('queues GraphExecutionFailed when the error message has invalid UTF-8', function () {
+        EmClosureTraceNode::$message = "bad \xB1 byte";
+
+        ['queued' => $queued, 'errors' => $errors] = emListen(GraphExecutionFailed::class, 'run failure', false);
+
+        expect($errors)->toBe([])->and($queued)->toHaveCount(1)
+            ->and($queued[0]->exception->getMessage())->toBe(mb_scrub("bad \xB1 byte", 'UTF-8'));
+    });
+
+    it('keeps the class names when a queued listener serializes the event again', function () {
+        $event = new GraphExecutionFailed('id', 'em', new State, new PDOException('no table'), 1.0);
+        (new ReflectionProperty(Exception::class, 'code'))->setValue($event->exception, '42S02'); // as PDO sets it
+
+        $twice = unserialize(serialize(unserialize(serialize($event))));
+
+        expect([$twice->exception->class, $twice->exception->originalClass, $twice->exception->getCode()])
+            ->toBe([PDOException::class, PDOException::class, '42S02']);
+    });
+
+    // A guard, which passes without the fix too: this event carries no exception.
+    it('gives a queued InterruptExpired listener the event', function (bool $replayed) {
+        ['sync' => $sync, 'queued' => $queued, 'errors' => $errors] = emListen(InterruptExpired::class, 'interrupt expiry', $replayed);
+
+        expect($errors)->toBe([])->and($sync)->toHaveCount(1)->and($queued)->toEqual($sync);
+    })->with(['live' => false, 'replayed' => true]);
 });
