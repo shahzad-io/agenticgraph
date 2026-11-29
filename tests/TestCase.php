@@ -7,6 +7,7 @@ use Illuminate\Support\Facades\File;
 use Orchestra\Testbench\TestCase as Orchestra;
 use Prism\Prism\PrismServiceProvider;
 use Shahzad\AgenticGraph\AgenticGraphServiceProvider;
+use Shahzad\AgenticGraph\Execution\RunEndMarker;
 use Shahzad\AgenticGraph\Tracing\TraceContext;
 
 class TestCase extends Orchestra
@@ -22,6 +23,7 @@ class TestCase extends Orchestra
 
     protected function tearDown(): void
     {
+        RunEndMarker::reset(); // static, and each test has its own database
         // Clear any TraceContext instance from container to prevent state leakage between tests
         app()->forgetInstance(TraceContext::class);
 
@@ -56,8 +58,36 @@ class TestCase extends Orchestra
             'driver' => 'array',
             'serialize' => false,
         ]);
-        foreach (File::allFiles(__DIR__.'/../database/migrations') as $migration) {
+        $this->useTestServerDatabase($app);
+        // The executions table first: MySQL and PostgreSQL refuse a foreign key to a table that does not exist yet.
+        $migrations = collect(File::allFiles(__DIR__.'/../database/migrations'))
+            ->sortBy(fn ($file) => $file->getFilename() === 'create_agenticgraph_executions_table.php.stub' ? 0 : 1);
+        foreach ($migrations as $migration) {
             (include $migration->getRealPath())->up();
         }
+    }
+
+    /**
+     * Runs the suite's database tests on MySQL or PostgreSQL: AGENTICGRAPH_TEST_DB=mysql|pgsql and
+     * AGENTICGRAPH_TEST_DB_PORT of a disposable server on 127.0.0.1 that has an `agenticgraph` database and no password
+     * (MYSQL_ALLOW_EMPTY_PASSWORD, POSTGRES_HOST_AUTH_METHOD=trust). Every table in it is dropped before each test.
+     */
+    private function useTestServerDatabase($app): void
+    {
+        $driver = getenv('AGENTICGRAPH_TEST_DB');
+        if ($driver === false) {
+            return;
+        }
+        $app['config']->set('database.connections.testing', [
+            'driver' => $driver,
+            'host' => '127.0.0.1',
+            'port' => (int) getenv('AGENTICGRAPH_TEST_DB_PORT'),
+            'database' => 'agenticgraph',
+            'username' => $driver === 'mysql' ? 'root' : 'postgres',
+            'password' => '',
+            'prefix' => '',
+        ]);
+        $app['db']->purge('testing');
+        $app['db']->connection('testing')->getSchemaBuilder()->dropAllTables();
     }
 }

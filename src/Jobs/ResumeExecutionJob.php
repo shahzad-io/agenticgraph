@@ -12,7 +12,6 @@ use Illuminate\Foundation\Bus\Dispatchable;
 use Illuminate\Queue\InteractsWithQueue;
 use Illuminate\Queue\SerializesModels;
 use Illuminate\Support\Facades\Log;
-use Shahzad\AgenticGraph\Contracts\InterruptHandlerInterface;
 use Shahzad\AgenticGraph\Contracts\InterruptServiceInterface;
 use Shahzad\AgenticGraph\Contracts\StorageInterface;
 use Shahzad\AgenticGraph\Events\GraphExecutionCompleted;
@@ -121,9 +120,14 @@ class ResumeExecutionJob implements ShouldBeUnique, ShouldQueue
                 fn () => ExecutionRepository::asQueuedRun($executionId, $resume),
             );
 
-            $this->resolveWithInput($interrupt, $resolution, $metadata); // The run paused again, with no end event.
+            $this->resolveWithInput($interrupt, $resolution, $metadata); // Already done when the run completed.
             $handlerTold = true;
-            $this->resolveInterruptHandler()?->resolved($interrupt, $resolution);
+            if ($completed) {
+                $this->resolveInterruptHandler()?->resolved($interrupt, $resolution);
+            } else {
+                // The run paused again: it is still open, so a handler error must not undo this resume.
+                $this->tellHandlerResolved($interrupt, $this->humanInput);
+            }
         } catch (ExecutionEndedException) {
             // The execution ended elsewhere (for example expired) while this worker ran it: nothing to write or retry.
             Log::info('AgenticGraph: worker stopped, execution already ended', ['interrupt_id' => $this->interruptId]);
@@ -147,7 +151,7 @@ class ResumeExecutionJob implements ShouldBeUnique, ShouldQueue
                     });
                 }
                 $this->logResumeFailure($interrupt, $checkpointId, $e);
-                $this->failJobOfCompletedRun($executionId, $e);
+                $this->failJobOfEndedRun($executionId, $e);
 
                 throw $e;
             }
@@ -157,15 +161,9 @@ class ResumeExecutionJob implements ShouldBeUnique, ShouldQueue
                 $interrupt->markPending(['last_error' => $this->errorDetails($e)]);
             }
 
-            $handler = $this->resolveInterruptHandler();
-            if ($handler) {
-                $handler->failed($interrupt, [
-                    'error_type' => $e::class,
-                    'message' => $e->getMessage(),
-                ]);
-            }
-
+            $this->tellHandlerFailed($interrupt, $e);
             $this->logResumeFailure($interrupt, $checkpointId, $e);
+            $this->failJobOfEndedRun($executionId, $e);
 
             throw $e;
         }
@@ -223,21 +221,6 @@ class ResumeExecutionJob implements ShouldBeUnique, ShouldQueue
             is_int($lastSeq) ? $lastSeq : null,
             fn () => $interrupt->resolve(['outcome' => 'skipped']),
         );
-    }
-
-    private function resolveInterruptHandler(): ?InterruptHandlerInterface
-    {
-        $handler = config('agenticgraph.interrupts.handler', null);
-        if (! $handler) {
-            return null;
-        }
-
-        $instance = is_string($handler) ? app($handler) : $handler;
-        if (! $instance instanceof InterruptHandlerInterface) {
-            return null;
-        }
-
-        return $instance;
     }
 
     /**

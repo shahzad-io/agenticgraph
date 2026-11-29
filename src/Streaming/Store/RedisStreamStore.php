@@ -5,7 +5,9 @@ declare(strict_types=1);
 namespace Shahzad\AgenticGraph\Streaming\Store;
 
 use Illuminate\Redis\Connections\Connection;
+use Illuminate\Redis\Connections\PredisConnection;
 use Illuminate\Support\Facades\Redis;
+use Predis\Response\ErrorInterface;
 use Shahzad\AgenticGraph\Streaming\Contracts\StreamEvent;
 use Shahzad\AgenticGraph\Streaming\Contracts\StreamStoreInterface;
 use Shahzad\AgenticGraph\Streaming\Events\StreamEventImpl;
@@ -46,12 +48,7 @@ final class RedisStreamStore implements StreamStoreInterface
             'payload' => json_encode($event->payload(), JSON_UNESCAPED_SLASHES),
         ];
         // XADD would store null as ""; leave null fields out so they read back as null.
-        $fields = array_filter($fields, fn ($value) => $value !== null);
-        if ($this->maxLen > 0) {
-            $this->connection->command('xadd', [$key, $id, $fields, $this->maxLen]);
-        } else {
-            $this->connection->command('xadd', [$key, $id, $fields]);
-        }
+        $this->add($key, $id, array_filter($fields, fn ($value) => $value !== null));
         if ($this->ttl > 0) {
             $this->connection->expire($key, $this->ttl);
         }
@@ -65,7 +62,7 @@ final class RedisStreamStore implements StreamStoreInterface
         if ($useBlocking) {
             $blockMs = (int) config('agenticgraph.streaming.sse.poll_interval_ms', 100);
             $xreadStart = $fromSeq <= 1 ? '0-0' : ($fromSeq - 1).'-0';
-            $entries = $this->connection->xread([$key => $xreadStart], $limit, $blockMs);
+            $entries = $this->blockingRead($key, $xreadStart, $limit, $blockMs);
             yield from $this->hydrateEntries($streamId, $entries, true);
 
             return;
@@ -73,6 +70,57 @@ final class RedisStreamStore implements StreamStoreInterface
 
         $entries = $this->connection->command('xrange', [$key, $startId, '+', $limit]);
         yield from $this->hydrateEntries($streamId, $entries, false);
+    }
+
+    /**
+     * The two clients take XADD's arguments differently, and report a rejected or failed XADD differently: phpredis
+     * returns false and keeps the text in getLastError(), predis throws, or returns an error object with its
+     * `exceptions` option off. An event that was not stored always throws here.
+     *
+     * @param  array<string, mixed>  $fields
+     */
+    private function add(string $key, string $id, array $fields): void
+    {
+        if ($this->connection instanceof PredisConnection) {
+            $result = $this->connection->command('xadd', $this->maxLen > 0
+                ? [$key, $fields, $id, ['trim' => ['MAXLEN', $this->maxLen]]]
+                : [$key, $fields, $id]);
+            if ($result instanceof ErrorInterface) {
+                throw new \RuntimeException("Redis XADD of {$id} to {$key} failed: {$result->getMessage()}");
+            }
+
+            return;
+        }
+
+        $client = $this->connection->client();
+        $client->clearLastError(); // So an error of an earlier command is not reported as this one.
+        $result = $this->connection->command('xadd', $this->maxLen > 0 ? [$key, $id, $fields, $this->maxLen] : [$key, $id, $fields]);
+        if ($result === false) {
+            throw new \RuntimeException("Redis XADD of {$id} to {$key} failed: ".($client->getLastError() ?? 'no error text'));
+        }
+    }
+
+    /**
+     * Predis adds the connection's key prefix to the other stream commands, but not to XREAD (2.x and 3.x), so it is
+     * sent raw with the prefixed key: a raw command is never prefixed, also if a later predis learns to prefix XREAD.
+     * The raw reply is turned into the shape phpredis returns, without the field pairs, which hydrate() reads.
+     *
+     * ponytail: single node only; a raw XREAD on a predis cluster connection is not routed by its key.
+     */
+    private function blockingRead(string $key, string $afterId, int $limit, int $blockMs): mixed
+    {
+        if (! $this->connection instanceof PredisConnection) {
+            return $this->connection->command('xread', [[$key => $afterId], $limit, $blockMs]);
+        }
+
+        $client = $this->connection->client();
+        $prefix = (string) ($client->getOptions()->prefix?->getPrefix() ?? '');
+        $reply = $client->executeRaw(['XREAD', 'COUNT', (string) $limit, 'BLOCK', (string) $blockMs, 'STREAMS', $prefix.$key, $afterId]);
+        if (is_string($reply)) { // an error reply; entries come as an array, and a timeout as null
+            throw new \RuntimeException("Redis XREAD of {$key} failed: {$reply}");
+        }
+
+        return is_array($reply) ? array_column($reply, 1, 0) : [];
     }
 
     public function lastSeq(string $streamId): ?int
@@ -112,7 +160,7 @@ final class RedisStreamStore implements StreamStoreInterface
         }
         $key = $this->prefix.$streamId;
         $minId = $beforeSeq.'-0';
-        $removed = $this->connection->command('xtrim', [$key, 'MINID', $minId]);
+        $removed = $this->trimBelow($key, $minId);
         if ($removed === 0 || $removed === false) {
             $maxId = ($beforeSeq - 1).'-0';
             $entries = $this->connection->command('xrange', [$key, '0-0', $maxId]);
@@ -132,6 +180,20 @@ final class RedisStreamStore implements StreamStoreInterface
                     $this->connection->command('xdel', [$key, $ids]);
                 }
             }
+        }
+    }
+
+    /** XTRIM MINID. The two clients take its arguments differently. False or 0: the caller deletes the entries itself. */
+    private function trimBelow(string $key, string $minId): mixed
+    {
+        if ($this->connection instanceof PredisConnection) {
+            return $this->connection->command('xtrim', [$key, 'MINID', $minId]);
+        }
+
+        try {
+            return $this->connection->command('xtrim', [$key, $minId, false, true]); // threshold, approx, minid
+        } catch (\ArgumentCountError) {
+            return false; // phpredis 5 cannot send MINID
         }
     }
 

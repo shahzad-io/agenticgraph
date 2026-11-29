@@ -3,8 +3,10 @@
 use Illuminate\Bus\Batch;
 use Illuminate\Contracts\Broadcasting\Broadcaster;
 use Illuminate\Database\Eloquent\ModelNotFoundException;
+use Illuminate\Database\QueryException;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Log\Events\MessageLogged;
+use Illuminate\Queue\Events\JobExceptionOccurred;
 use Illuminate\Queue\Events\JobFailed;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\DB;
@@ -19,6 +21,11 @@ use Shahzad\AgenticGraph\Events\GraphExecutionFailed;
 use Shahzad\AgenticGraph\Events\GraphExecutionSkipped;
 use Shahzad\AgenticGraph\Events\GraphExecutionStarted;
 use Shahzad\AgenticGraph\Events\InterruptExpired;
+use Shahzad\AgenticGraph\Events\NodeExecutionCompleted;
+use Shahzad\AgenticGraph\Events\NodeExecutionStarted;
+use Shahzad\AgenticGraph\Events\NodeResumed;
+use Shahzad\AgenticGraph\Exceptions\ExecutionEndedException;
+use Shahzad\AgenticGraph\Exceptions\InterruptExpiredException;
 use Shahzad\AgenticGraph\Execution\ExecutionContext;
 use Shahzad\AgenticGraph\Execution\ExecutionMode;
 use Shahzad\AgenticGraph\Execution\ExecutionOptions;
@@ -32,6 +39,7 @@ use Shahzad\AgenticGraph\Facades\AgenticGraph;
 use Shahzad\AgenticGraph\Graph\Graph;
 use Shahzad\AgenticGraph\Graph\GraphBuilder;
 use Shahzad\AgenticGraph\Graph\GraphRegistry;
+use Shahzad\AgenticGraph\Jobs\ContinueExecutionJob;
 use Shahzad\AgenticGraph\Jobs\ExecuteGraphJob;
 use Shahzad\AgenticGraph\Jobs\ExecuteNodeJob;
 use Shahzad\AgenticGraph\Jobs\ResumeExecutionJob;
@@ -118,12 +126,41 @@ class RELProbeNode extends AbstractNode
     }
 }
 
+/** Fails its first run only. */
+class RELFlakyNode extends RELNode
+{
+    public static int $runs = 0;
+
+    public function execute(StateContract $state): StateContract
+    {
+        if (++self::$runs === 1) {
+            throw new RuntimeException('node broke once');
+        }
+
+        return $state;
+    }
+}
+
+/** A second approval, so that a resumed run pauses again. */
+class RELSecondApprovalNode extends RELApprovalNode
+{
+    public function shouldInterrupt(StateContract $state): bool
+    {
+        return ! $state->has('approved_twice');
+    }
+}
+
 class RELHandler implements InterruptHandlerInterface
 {
     /** @var list<array{0: string, 1: mixed}> */
     public static array $calls = [];
 
     public static bool $resolvedThrows = false;
+
+    public static bool $failedThrows = false;
+
+    /** @var list<array{0: string, 1: string|null, 2: mixed}> the record each call got: method, status, resolution */
+    public static array $records = [];
 
     public function handle(InterruptRecord $interrupt): InterruptRecord
     {
@@ -133,6 +170,7 @@ class RELHandler implements InterruptHandlerInterface
     public function resolved(InterruptRecord $interrupt, mixed $humanInput): void
     {
         self::$calls[] = ['resolved', $humanInput];
+        self::$records[] = ['resolved', $interrupt->status(), $interrupt->getAttribute('resolution')];
         if (self::$resolvedThrows) {
             throw new RuntimeException('handler broke');
         }
@@ -141,6 +179,10 @@ class RELHandler implements InterruptHandlerInterface
     public function failed(InterruptRecord $interrupt, mixed $error): void
     {
         self::$calls[] = ['failed', $error];
+        self::$records[] = ['failed', $interrupt->status(), $interrupt->getAttribute('resolution')];
+        if (self::$failedThrows) {
+            throw new RuntimeException('handler broke');
+        }
     }
 }
 
@@ -344,6 +386,9 @@ beforeEach(function () {
     app()->forgetInstance(StreamStoreInterface::class);
     RELHandler::$calls = [];
     RELHandler::$resolvedThrows = false;
+    RELHandler::$failedThrows = false;
+    RELHandler::$records = [];
+    RELFlakyNode::$runs = 0;
 });
 
 // Item 1: a completion listener throws.
@@ -832,3 +877,354 @@ it('keeps the run-ending path going when the logger itself fails', function () {
     expect(trim(Artisan::output()))->toBe('Expired 2 execution(s).');
     Exceptions::assertReportedCount(2);
 });
+
+// 0.5.0 item 2: a run failure with tries left records the job as failed.
+
+/** @return list<string> the statuses of the stored terminals, without the `interrupted` ones */
+function relEndStatuses(string $streamId): array
+{
+    $statuses = [];
+    foreach (app(StreamStoreInterface::class)->readFrom($streamId, 1, 200) as $event) {
+        if ($event->type() === 'execution_terminal' && $event->payload()['status'] !== 'interrupted') {
+            $statuses[] = $event->payload()['status'];
+        }
+    }
+
+    return $statuses;
+}
+
+/** @return ArrayObject<int, string> the execution id of each event of this class */
+function relSeen(string $event): ArrayObject
+{
+    $seen = new ArrayObject;
+    Event::listen($event, function (object $e) use ($seen): void {
+        $seen[] = $e->executionId;
+    });
+
+    return $seen;
+}
+
+/** A ContinueExecutionJob on the database queue, for a run stored as running. */
+function relContinueJob(string $graph, StreamingMode $streaming, array $state = [], ?StreamResumePayload $payload = null, bool $failedRow = false): array
+{
+    $id = 'exec_rel_continue';
+    $streamId = $streaming === StreamingMode::NONE ? null : 'stream_rel_continue';
+    $repo = app(ExecutionRepository::class);
+    $repo->queued($id, $graph, [], $streamId, relOptions($streaming));
+    $repo->started($id, $graph);
+    if ($failedRow) {
+        $repo->failed($id, 'crashed earlier');
+    }
+    dispatch(new ContinueExecutionJob($graph, $id, $state, 'step', null, relOptions($streaming), $streamId, 0, $payload));
+
+    return ['id' => $id, 'stream_id' => (string) $streamId];
+}
+
+function relPayload(): StreamResumePayload
+{
+    return new StreamResumePayload(fromSeq: 0, resumedAtSeq: 1, gapEvents: [], checkpointId: 'cp');
+}
+
+it('records one failed job for a node failure with tries 3', function (string $job, StreamingMode $streaming) {
+    config()->set('agenticgraph.execution.tries', 3);
+    config()->set('agenticgraph.execution.resume_tries', 3);
+    $failed = relFailedJobs();
+    $seen = relSeen(GraphExecutionFailed::class);
+    if ($job === 'ResumeExecutionJob') {
+        $run = relQueuedResume($streaming, ['fail_after_approval' => true]);
+    } else {
+        relGraph('rel-fail');
+        if ($job === 'ExecuteGraphJob') {
+            $handle = AgenticGraph::execute('rel-fail', new State(['boom' => true]), relOptions($streaming));
+            $run = ['id' => $handle->id(), 'stream_id' => (string) relRow($handle->id())->stream_id];
+        } else {
+            $run = relContinueJob('rel-fail', $streaming, ['boom' => true]);
+        }
+    }
+
+    relWork(3);
+
+    expect($failed->getArrayCopy())->toBe([[$job, 'node broke']])
+        ->and($seen->getArrayCopy())->toBe([$run['id']])
+        ->and(relRow($run['id'])->status)->toBe('failed')
+        ->and(DB::table('jobs')->count())->toBe(0);
+    if ($streaming !== StreamingMode::NONE) {
+        expect(relEndStatuses($run['stream_id']))->toBe(['failed']);
+    }
+})->with(['ExecuteGraphJob', 'ResumeExecutionJob', 'ContinueExecutionJob'])->with(['non-streaming' => StreamingMode::NONE, 'streaming' => StreamingMode::SSE]);
+
+it('records the resume job as failed with the run error when the handler failed() throws', function (int $tries) {
+    config()->set('agenticgraph.execution.resume_tries', $tries);
+    Exceptions::fake();
+    $failed = relFailedJobs();
+    $run = relQueuedResume(StreamingMode::NONE, ['fail_after_approval' => true]);
+    RELHandler::$failedThrows = true;
+
+    relWork($tries);
+
+    expect($failed->getArrayCopy())->toBe([['ResumeExecutionJob', 'node broke']])
+        ->and(count(RELHandler::$calls))->toBe(1)
+        ->and(relRow($run['id'])->status)->toBe('failed');
+    Exceptions::assertReported(fn (RuntimeException $e) => $e->getMessage() === 'handler broke');
+})->with(['tries 1' => 1, 'tries 3' => 3]);
+
+it('retries a recovery job that has a resume payload, which reopens the failed run', function () {
+    $failed = relFailedJobs();
+    relGraph('rel-flaky', RELFlakyNode::class);
+    $run = relContinueJob('rel-flaky', StreamingMode::SSE, payload: relPayload(), failedRow: true);
+
+    relWork(3);
+
+    expect(RELFlakyNode::$runs)->toBe(2)
+        ->and($failed->getArrayCopy())->toBe([])
+        ->and(relRow($run['id'])->status)->toBe('completed')
+        ->and(DB::table('jobs')->count())->toBe(0);
+});
+
+it('fails a recovery job whose reopened run completed, with tries left', function () {
+    $failed = relFailedJobs();
+    relThrowingListener(GraphExecutionCompleted::class);
+    relGraph('rel-complete');
+    $run = relContinueJob('rel-complete', StreamingMode::SSE, payload: relPayload(), failedRow: true);
+
+    relWork(3);
+
+    expect($failed->getArrayCopy())->toBe([['ContinueExecutionJob', 'listener broke']])
+        ->and(relRow($run['id'])->status)->toBe('completed');
+});
+
+/** started() throws on its first call, and the row keeps its status. */
+function relBreakStartOnce(): void
+{
+    DB::statement("CREATE TRIGGER rel_no_start BEFORE UPDATE ON agenticgraph_executions WHEN NEW.status = 'running' BEGIN SELECT RAISE(ABORT, 'started broke'); END");
+    Event::listen(JobExceptionOccurred::class, fn () => DB::statement('DROP TRIGGER IF EXISTS rel_no_start'));
+}
+
+it('retries an error that leaves the run open', function () {
+    config()->set('agenticgraph.execution.tries', 3);
+    $failed = relFailedJobs();
+    $seen = relSeen(GraphExecutionFailed::class);
+    $nodes = relSeen(NodeExecutionStarted::class);
+    relGraph('rel-open');
+    $handle = AgenticGraph::execute('rel-open', new State, relOptions());
+    relBreakStartOnce();
+
+    relWork(3);
+
+    expect($failed->getArrayCopy())->toBe([])
+        ->and($seen->getArrayCopy())->toBe([])
+        ->and(count($nodes))->toBe(1)
+        ->and(relRow($handle->id())->status)->toBe('completed');
+});
+
+// 0.5.0 item 3: a start listener throws in a non-streaming run.
+
+it('ends a non-streaming sync run as failed when a start listener throws', function () {
+    $error = new RuntimeException('listener broke');
+    $events = new ArrayObject;
+    Event::listen(GraphExecutionFailed::class, function (GraphExecutionFailed $e) use ($events): void {
+        $events[] = $e;
+    });
+    Event::listen(GraphExecutionStarted::class, fn () => throw $error);
+    $nodes = relSeen(NodeExecutionStarted::class);
+    relGraph('rel-start');
+
+    $caught = null;
+    try {
+        AgenticGraph::execute('rel-start', new State, relOptions(StreamingMode::NONE, ExecutionMode::SYNC));
+    } catch (Throwable $e) {
+        $caught = $e;
+    }
+
+    $row = DB::table('agenticgraph_executions')->first();
+    expect($caught)->toBe($error)
+        ->and([$row->status, $row->error])->toBe(['failed', 'listener broke'])
+        ->and(count($events))->toBe(1)
+        ->and($events[0]->exception)->toBe($error)
+        ->and(count($nodes))->toBe(0)
+        ->and(relBound())->toBe([]);
+});
+
+it('records one failed job, and runs no node, when a start listener throws in a queued run', function () {
+    config()->set('agenticgraph.execution.tries', 3);
+    $failed = relFailedJobs();
+    $seen = relSeen(GraphExecutionFailed::class);
+    $nodes = relSeen(NodeExecutionStarted::class);
+    $broken = true;
+    Event::listen(GraphExecutionStarted::class, function () use (&$broken): void {
+        if ($broken) {
+            $broken = false; // A retry would get past the listener and run the graph.
+            throw new RuntimeException('listener broke');
+        }
+    });
+    relGraph('rel-start');
+    $handle = AgenticGraph::execute('rel-start', new State, relOptions());
+
+    relWork(3);
+
+    expect($failed->getArrayCopy())->toBe([['ExecuteGraphJob', 'listener broke']])
+        ->and($seen->getArrayCopy())->toBe([$handle->id()])
+        ->and(count($nodes))->toBe(0)
+        ->and(relRow($handle->id())->status)->toBe('failed');
+});
+
+it('ends nothing when started() throws', function () {
+    $seen = relSeen(GraphExecutionFailed::class);
+    relGraph('rel-start');
+    relBreakStartOnce();
+
+    expect(fn () => AgenticGraph::execute('rel-start', new State, relOptions(StreamingMode::NONE, ExecutionMode::SYNC)))
+        ->toThrow(QueryException::class, 'started broke');
+
+    expect($seen->getArrayCopy())->toBe([])
+        ->and(DB::table('agenticgraph_executions')->value('status'))->toBe('queued')
+        ->and(relBound())->toBe([]);
+});
+
+// 0.5.0 item 4: the interrupt handler of a sync resume.
+
+/** @return array{0: object, 1: InterruptRecord} a sync run paused at its approval interrupt */
+function relSyncPaused(StreamingMode $streaming, array $state = []): array
+{
+    relGraph('rel-approval', RELApprovalNode::class);
+    $handle = AgenticGraph::execute('rel-approval', new State($state), relOptions($streaming, ExecutionMode::SYNC));
+
+    return [$handle, InterruptRecord::query()->forExecution($handle->id())->latest('id')->firstOrFail()];
+}
+
+dataset('sync resume modes', ['non-streaming' => StreamingMode::NONE, 'streaming' => StreamingMode::ITERATOR]);
+
+it('calls failed() once for a failed sync resume, with the resolved record', function (StreamingMode $streaming) {
+    [$handle] = relSyncPaused($streaming, ['fail_after_approval' => true]);
+
+    expect(fn () => $handle->resume(['approved' => true]))->toThrow(RuntimeException::class, 'node broke');
+
+    expect(RELHandler::$calls)->toBe([['failed', ['error_type' => RuntimeException::class, 'message' => 'node broke']]])
+        ->and(RELHandler::$records)->toBe([['failed', 'resolved', ['outcome' => 'failed']]]);
+})->with('sync resume modes');
+
+it('calls failed() with a pending record for a sync resume that fails before the run', function (StreamingMode $streaming) {
+    [$handle, $interrupt] = relSyncPaused($streaming);
+    app(GraphRegistry::class)->unregister('rel-approval');
+
+    expect(fn () => $handle->resume(['approved' => true]))->toThrow(RuntimeException::class, 'not found');
+
+    expect(array_column(RELHandler::$calls, 0))->toBe(['failed'])
+        ->and(RELHandler::$records)->toBe([['failed', 'pending', null]])
+        ->and($interrupt->fresh()->status())->toBe('pending')
+        ->and($interrupt->fresh()->metadata()['last_error']['type'])->toBe(RuntimeException::class);
+})->with('sync resume modes');
+
+it('reports a failed() error and gives the sync caller the run error', function (StreamingMode $streaming) {
+    Exceptions::fake();
+    [$handle] = relSyncPaused($streaming, ['fail_after_approval' => true]);
+    RELHandler::$failedThrows = true;
+
+    expect(fn () => $handle->resume(['approved' => true]))->toThrow(RuntimeException::class, 'node broke');
+
+    expect(count(RELHandler::$calls))->toBe(1);
+    Exceptions::assertReported(fn (RuntimeException $e) => $e->getMessage() === 'handler broke');
+})->with('sync resume modes');
+
+it('does not call the handler when the sync resume throws ExecutionEndedException or InterruptExpiredException', function (string $case, StreamingMode $streaming) {
+    [$handle, $interrupt] = relSyncPaused($streaming);
+    if ($case === 'ended elsewhere') {
+        Event::listen(NodeExecutionCompleted::class, fn () => DB::table('agenticgraph_executions')->update(['status' => 'failed']));
+        $expected = ExecutionEndedException::class;
+    } else {
+        // Inside the run call: the interrupt expired after resume() checked it.
+        Event::listen(NodeResumed::class, fn () => throw new InterruptExpiredException($interrupt));
+        $expected = InterruptExpiredException::class;
+    }
+
+    expect(fn () => $handle->resume(['approved' => true]))->toThrow($expected);
+
+    expect(RELHandler::$calls)->toBe([]);
+})->with(['ended elsewhere', 'expired'])->with('sync resume modes');
+
+it('does not call the handler for an already expired interrupt', function () {
+    [$handle, $interrupt] = relSyncPaused(StreamingMode::NONE);
+    $interrupt->update(['status' => 'expired']);
+
+    expect(fn () => $handle->resume(['approved' => true]))->toThrow(InterruptExpiredException::class);
+
+    expect(RELHandler::$calls)->toBe([]);
+});
+
+it('calls resolved() once for a successful sync resume', function (StreamingMode $streaming) {
+    [$handle] = relSyncPaused($streaming);
+
+    $resumed = $handle->resume(['approved' => true]);
+
+    $input = ['input' => ['approved' => true]];
+    expect($resumed->isCompleted())->toBeTrue()
+        ->and(RELHandler::$calls)->toBe([['resolved', $input]])
+        ->and(RELHandler::$records)->toBe([['resolved', 'resolved', $input]]);
+})->with('sync resume modes');
+
+it('calls resolved() once for a sync resume that pauses again', function (StreamingMode $streaming) {
+    AgenticGraph::register('rel-twice', GraphBuilder::create('rel-twice')
+        ->addNode('first', RELApprovalNode::class)
+        ->addNode('second', RELSecondApprovalNode::class)
+        ->addEdge('first', 'second')
+        ->setEntryPoint('first')
+        ->addExitPoint('second')
+        ->build());
+    $handle = AgenticGraph::execute('rel-twice', new State, relOptions($streaming, ExecutionMode::SYNC));
+
+    $resumed = $handle->resume(['approved' => true]);
+
+    expect($resumed->isInterrupted())->toBeTrue()
+        ->and(RELHandler::$calls)->toBe([['resolved', ['input' => ['approved' => true]]]]);
+})->with('sync resume modes');
+
+it('calls resolved(), not failed(), when a completion listener of a sync resume throws', function (StreamingMode $streaming) {
+    [$handle] = relSyncPaused($streaming);
+    relThrowingListener(GraphExecutionCompleted::class);
+
+    expect(fn () => $handle->resume(['approved' => true]))->toThrow(RuntimeException::class, 'listener broke');
+
+    expect(RELHandler::$calls)->toBe([['resolved', ['input' => ['approved' => true]]]]);
+})->with('sync resume modes');
+
+it('reports a resolved() error and still returns the handle of a successful sync resume', function (StreamingMode $streaming) {
+    Exceptions::fake();
+    [$handle] = relSyncPaused($streaming);
+    RELHandler::$resolvedThrows = true;
+
+    expect($handle->resume(['approved' => true])->isCompleted())->toBeTrue();
+
+    expect(array_column(RELHandler::$calls, 0))->toBe(['resolved']);
+    Exceptions::assertReported(fn (RuntimeException $e) => $e->getMessage() === 'handler broke');
+})->with('sync resume modes');
+
+it('reports a resolved() error of a queued resume that pauses again, and leaves the old interrupt resolved', function (StreamingMode $streaming) {
+    config()->set('agenticgraph.execution.resume_tries', 3);
+    Exceptions::fake();
+    $failed = relFailedJobs();
+    AgenticGraph::register('rel-twice', GraphBuilder::create('rel-twice')
+        ->addNode('first', RELApprovalNode::class)
+        ->addNode('second', RELSecondApprovalNode::class)
+        ->addEdge('first', 'second')
+        ->setEntryPoint('first')
+        ->addExitPoint('second')
+        ->build());
+    $handle = AgenticGraph::execute('rel-twice', new State, relOptions($streaming));
+    relWork();
+    $old = InterruptRecord::query()->forExecution($handle->id())->latest('id')->firstOrFail();
+    $handle->refresh()->resume(['approved' => true]);
+    RELHandler::$resolvedThrows = true;
+
+    relWork(3);
+
+    $old->refresh();
+    $input = ['input' => ['approved' => true]];
+    expect([$old->status(), $old->getAttribute('resolution')])->toBe(['resolved', $input])
+        ->and($old->metadata())->not->toHaveKey('last_error')
+        ->and(RELHandler::$calls)->toBe([['resolved', $input]])
+        ->and($failed->getArrayCopy())->toBe([])
+        ->and(DB::table('jobs')->count())->toBe(0)
+        ->and(relRow($handle->id())->status)->toBe('interrupted')
+        ->and(InterruptRecord::query()->forExecution($handle->id())->pending()->count())->toBe(1);
+    Exceptions::assertReported(fn (RuntimeException $e) => $e->getMessage() === 'handler broke');
+})->with(['non-streaming' => StreamingMode::NONE, 'streaming' => StreamingMode::SSE]);

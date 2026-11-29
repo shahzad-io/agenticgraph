@@ -1,6 +1,7 @@
 <?php
 
 use Illuminate\Support\Facades\Artisan;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\File;
 use Illuminate\Support\Facades\Schema;
 
@@ -33,7 +34,7 @@ function dropAgenticgraphTables(): void
 {
     Schema::disableForeignKeyConstraints();
 
-    foreach (['agenticgraph_checkpoints', 'agenticgraph_executions', 'stream_events', 'agenticgraph_interrupts', 'migrations'] as $table) {
+    foreach (['agenticgraph_checkpoints', 'agenticgraph_executions', 'stream_events', 'agenticgraph_interrupts', 'agenticgraph_batch_results', 'migrations'] as $table) {
         Schema::dropIfExists($table);
     }
 
@@ -95,4 +96,73 @@ it('rolls the upgrade migrations back when their columns are already gone', func
     }
 
     expect(Schema::hasColumns('agenticgraph_executions', ['checkpoint_node_count', 'execution_options', 'stream_id', 'interrupted_at']))->toBeFalse();
+});
+
+const END_MARKER_MIGRATION = 'zzzz_add_end_marker_to_agenticgraph_executions_table';
+
+/** @return list<list<string>> the columns of every index that names an end marker column */
+function endMarkerIndexes(): array
+{
+    return array_values(array_filter(
+        array_column(Schema::getIndexes('agenticgraph_executions'), 'columns'),
+        fn (array $columns): bool => array_intersect($columns, ['end_pending_at', 'end_claim', 'end_pending']) !== [],
+    ));
+}
+
+/** @return array<string, bool> column => nullable, for the end marker columns that exist */
+function endMarkerColumns(): array
+{
+    $columns = array_column(Schema::getColumns('agenticgraph_executions'), 'nullable', 'name');
+    $columns = array_intersect_key($columns, array_flip(['end_pending_at', 'end_claim', 'end_pending']));
+    ksort($columns);
+
+    return $columns;
+}
+
+it('creates the three end marker columns and one index on a fresh install', function () {
+    publishAndMigrate();
+
+    expect(endMarkerColumns())->toBe(['end_claim' => true, 'end_pending' => true, 'end_pending_at' => true])
+        ->and(endMarkerIndexes())->toBe([['end_pending_at']]);
+});
+
+it('adds the end marker to a 0.4.x app with runs, and rolls it back alone', function () {
+    publishAndMigrate();
+    $fresh = agenticgraphSchema();
+    clearPublishedMigrations();
+
+    // A 0.4.x app: every migration but the new one.
+    test()->refreshApplication();
+    dropAgenticgraphTables();
+    Artisan::call('vendor:publish', ['--tag' => 'agenticgraph-migrations']);
+    File::delete(File::glob(database_path('migrations/*'.END_MARKER_MIGRATION.'.php')));
+    Artisan::call('migrate');
+    $before = agenticgraphSchema();
+    DB::table('agenticgraph_executions')->insert(['id' => 'old-run', 'graph_name' => 'g', 'status' => 'completed']);
+    expect(endMarkerColumns())->toBe([]);
+
+    // Upgrade: publish again (the app keeps its files) and migrate.
+    File::copy(__DIR__.'/../../database/migrations/'.END_MARKER_MIGRATION.'.php', database_path('migrations/2099_01_01_000000_'.END_MARKER_MIGRATION.'.php'));
+    expect(Artisan::call('migrate'))->toBe(0)
+        ->and(agenticgraphSchema())->toBe($fresh)
+        ->and(DB::table('agenticgraph_executions')->where('id', 'old-run')->value('end_claim'))->toBeNull();
+
+    expect(Artisan::call('migrate:rollback', ['--step' => 1]))->toBe(0)
+        ->and(agenticgraphSchema())->toBe($before)
+        ->and(DB::table('agenticgraph_executions')->value('id'))->toBe('old-run');
+
+    expect(Artisan::call('migrate'))->toBe(0)->and(agenticgraphSchema())->toBe($fresh);
+});
+
+it('guards the end marker migration both ways', function () {
+    $migration = include __DIR__.'/../../database/migrations/'.END_MARKER_MIGRATION.'.php';
+
+    $migration->up(); // TestCase already ran it
+    $migration->down();
+    $migration->down();
+    expect(endMarkerColumns())->toBe([])->and(endMarkerIndexes())->toBe([]);
+
+    $migration->up();
+    $migration->up();
+    expect(endMarkerColumns())->toHaveCount(3)->and(endMarkerIndexes())->toBe([['end_pending_at']]);
 });

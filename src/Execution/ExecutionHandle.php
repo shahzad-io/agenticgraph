@@ -8,6 +8,7 @@ use Illuminate\Support\Facades\Route;
 use Shahzad\AgenticGraph\Contracts\StateContract;
 use Shahzad\AgenticGraph\Events\GraphExecutionCompleted;
 use Shahzad\AgenticGraph\Events\GraphExecutionFailed;
+use Shahzad\AgenticGraph\Exceptions\ExecutionEndedException;
 use Shahzad\AgenticGraph\Exceptions\InterruptExpiredException;
 use Shahzad\AgenticGraph\Exceptions\InterruptPersistenceDisabledException;
 use Shahzad\AgenticGraph\Jobs\ResumeExecutionJob;
@@ -363,9 +364,14 @@ final class ExecutionHandle
             throw new \RuntimeException('No interrupt checkpoint found for execution.');
         }
 
+        // Found before the run: a failed or finished resume tells the interrupt handler about this record.
+        $resumed = $this->openInterruptForCheckpoint($checkpoint->id);
+        $completed = false; // This resume completed the run: set before its completion listeners run.
+
         // The run's end is stored with its interrupt before any listener of that end runs, as in a queued resume.
-        $resolveBeforeListeners = function (GraphExecutionCompleted|GraphExecutionFailed $event) use ($checkpoint, $input): void {
+        $resolveBeforeListeners = function (GraphExecutionCompleted|GraphExecutionFailed $event) use ($checkpoint, $input, &$completed): void {
             if ($event instanceof GraphExecutionCompleted) {
+                $completed = true;
                 $this->resolvePendingInterruptForCheckpoint($checkpoint->id, $input);
 
                 return;
@@ -376,9 +382,28 @@ final class ExecutionHandle
             }
         };
 
-        if ($this->options->streaming === StreamingMode::NONE) {
-            $state = RunEndEvent::beforeListeners($checkpoint->executionId, $resolveBeforeListeners, fn () => $this->executor->resumeWithInput($checkpoint->id, $input));
-            $this->resolvePendingInterruptForCheckpoint($checkpoint->id, $input);
+        $handle = null;
+        try {
+            if ($this->options->streaming === StreamingMode::NONE) {
+                $state = RunEndEvent::beforeListeners($checkpoint->executionId, $resolveBeforeListeners, fn () => $this->executor->resumeWithInput($checkpoint->id, $input));
+            } else {
+                $streamOptions = StreamOptions::fromExecution(
+                    $this->options,
+                    delivery: $this->options->streaming->value,
+                );
+                $handle = RunEndEvent::beforeListeners($checkpoint->executionId, $resolveBeforeListeners, fn () => app(StreamResumption::class)->resumeStream($checkpoint->id, $input, $streamOptions));
+                $state = $handle->getFinalState();
+            }
+        } catch (\Throwable $e) {
+            $this->endFailedSyncResume($resumed, $checkpoint->id, $input, $completed, $e);
+
+            throw $e;
+        }
+
+        $this->resolvePendingInterruptForCheckpoint($checkpoint->id, $input);
+        $this->tellHandlerResolved($resumed, $input);
+
+        if ($handle === null) {
             $status = $state->hasInterrupt() ? ExecutionStatus::INTERRUPTED : ExecutionStatus::COMPLETED;
 
             return new self(
@@ -393,13 +418,6 @@ final class ExecutionHandle
             );
         }
 
-        $streamOptions = StreamOptions::fromExecution(
-            $this->options,
-            delivery: $this->options->streaming->value,
-        );
-        $handle = RunEndEvent::beforeListeners($checkpoint->executionId, $resolveBeforeListeners, fn () => app(StreamResumption::class)->resumeStream($checkpoint->id, $input, $streamOptions));
-        $this->resolvePendingInterruptForCheckpoint($checkpoint->id, $input);
-        $state = $handle->getFinalState();
         $status = $state->hasInterrupt() ? ExecutionStatus::INTERRUPTED : ExecutionStatus::COMPLETED;
 
         return new self(
@@ -414,6 +432,39 @@ final class ExecutionHandle
             finalState: $status === ExecutionStatus::COMPLETED ? $state : null,
             streamId: $handle->streamId()
         );
+    }
+
+    /**
+     * The interrupt of a sync resume that threw, by the rule of ResumeExecutionJob. Nothing here replaces the run's
+     * error, which the caller throws.
+     */
+    private function endFailedSyncResume(?InterruptRecord $interrupt, string $checkpointId, mixed $input, bool $completed, \Throwable $e): void
+    {
+        if ($interrupt === null || $e instanceof ExecutionEndedException || $e instanceof InterruptExpiredException) {
+            return;
+        }
+
+        try {
+            $interrupt->refresh();
+            $status = app(ExecutionRepository::class)->getStatus((string) $interrupt->executionId());
+            if ($status === 'completed') {
+                // What failed came after the end, for example a completion listener: the resume itself succeeded.
+                if ($completed) {
+                    $this->resolvePendingInterruptForCheckpoint($checkpointId, $input);
+                    $this->tellHandlerResolved($interrupt, $input);
+                }
+
+                return;
+            }
+            if ($status === 'failed') {
+                $this->resolveAsFailed($interrupt, $e);
+            } elseif ($interrupt->status() === 'pending') {
+                $interrupt->markPending(['last_error' => $this->errorDetails($e)]);
+            }
+            $this->tellHandlerFailed($interrupt, $e);
+        } catch (\Throwable $bookkeepingError) {
+            RunEndEvent::report($bookkeepingError);
+        }
     }
 
     private function resumeAnchorCheckpointId(): ?string

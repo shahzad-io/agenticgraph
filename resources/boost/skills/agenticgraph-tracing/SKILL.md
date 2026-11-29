@@ -133,6 +133,7 @@ Docs: `/docs/tracing#span-tree`.
 - Spans stay in memory in the process that made them. That process sends them as one **segment** when the run completes or fails, when a node interrupts, when a queued job for the run ends, or when an execution scope exits mid-trace.
 - Segment kinds: `initial` (run start), `resumed` (after an interrupt), `continued` (queue jobs). At most one segment is `final`: the completed or failed one. A paused trace has none yet.
 - An execution that `agenticgraph:executions:expire` fails (0.2.1) sends a final segment on the original root span, so the trace ends instead of staying open.
+- A run end event that the repair pass of the same command replays (core 0.5.0) has a `continued` segment. For a completion it starts at the completion time minus the duration, so the root span ends when the run completed (to the second). For a failure it opens at the replay and the failed root span has almost no duration. Spans that stayed in the memory of a process that died are lost.
 - The receiver merges segments by trace id. Nothing is repeated across segments.
 - The listener is synchronous. No queue worker is involved. In an HTTP request the send runs after the response; in console, queue and tests it runs immediately.
 - There is no trace buffer in the cache and no `tracing.buffer` config.

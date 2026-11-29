@@ -1,5 +1,95 @@
 # Changelog
 
+## 0.5.0 - unreleased
+
+Run ends can be repaired, a failed queued run is recorded as a failed job, and a sync resume tells your interrupt handler. One migration, two optional config keys, one new exception class, no public signature change. The stream wire contract is unchanged. Read **Behavior changes** and **Upgrade** before you update.
+
+### Added
+
+- **The repair pass.** `agenticgraph:executions:expire` now repairs run ends after it expires runs. A run end is stored with a marker. When the process that ended the run stops, or cannot write, a later pass writes the stream frames that are missing, then fires the run end event: `GraphExecutionCompleted`, `GraphExecutionFailed` or `GraphExecutionSkipped`, and `InterruptExpired` for an interrupt expiry. It repairs the ends of sync and async runs, streaming or not, whoever ended them: a coordinator, a job's `failed()`, a skip, a parallel batch failure and both expire commands.
+  - Frames: only the missing ones are written. If `graph_complete` or `graph_failed` is the last stored event, only the `execution_terminal` is added. The run's event type filter applies to a repaired graph frame, and the terminal is always written. New events get sequence numbers above the ones the run had, also in an empty store. A broadcast stream also gets the live terminal and `stream_close`, on a best-effort basis.
+  - The event fires **at most once**. It is claimed just before it is dispatched.
+  - `--limit` applies to repairs separately, with the same value. A pass can expire that many runs and repair that many ends. When it repairs any, it also prints `Repaired N run end(s).` An error in one repair is reported, the pass goes on, and a later pass tries that one again.
+  - An end older than `execution.end_repair_max_age` is dropped, with no frames and no event, and one warning in the log. Frames are also dropped, with a warning, when the end is older than the stream store keeps a stream (the Redis `ttl`, or `retention.max_age_hours` for the database store; 0 adds no limit). The event is still replayed.
+- **`Shahzad\AgenticGraph\Exceptions\RecoveredRunEndException`** (final, extends `RuntimeException`): the exception of a replayed `GraphExecutionFailed`. It has `executionId`, `originalClass` (a string) and `originalMessage`. `getMessage()` is the original message, the code is 0 and there is no previous exception.
+- **What a replayed event carries.** The state is a plain `State`, from the row's final state, else its initial state.
+  - `GraphExecutionFailed` of a run failure: `RecoveredRunEndException`, `durationMs` 0.0, the stored root span id, no `reason`.
+  - `GraphExecutionFailed` of an expiry: a rebuilt `StaleExecutionException` or `InterruptExpiredException`, with its `reason`. When the interrupt record is gone, a `RecoveredRunEndException`.
+  - `GraphExecutionCompleted`: the row's final state, duration and completion time (to the second), `statistics` `[]`, the stored root span id. For a resumed run the duration is that of the last segment, as it is live.
+  - `GraphExecutionSkipped`: the stored reason. The run is marked as skipped first.
+  - `InterruptExpired`: after the failed event, when the interrupt record exists. `occurredAt` is the time of the replay.
+- **A replayed event has a trace segment** of kind `continued`. For a completion it ends at the completion time, so the root span has the run's times. For a failure it opens at the replay, and the failed root span has almost no duration.
+- **Config** (both under `execution`): `end_repair_grace` (`AGENTICGRAPH_EXECUTION_END_REPAIR_GRACE`, seconds, default 60, minimum 10) and `end_repair_max_age` (`AGENTICGRAPH_EXECUTION_END_REPAIR_MAX_AGE`, seconds, default 86400, minimum 1). A published config without the keys uses the defaults.
+- **The end marker migration** adds `end_pending_at` (indexed), `end_claim` and `end_pending` to `agenticgraph_executions`. A normal run end costs one more `UPDATE`.
+
+### Fixed
+
+- **A queued listener of `GraphExecutionFailed`, `NodeExecutionFailed` or `LlmCallFailed` now receives the event** (also present in 0.4.3). With `zend.exception_ignore_args=Off`, an exception trace holds the arguments of every frame. A closure or a database connection there stopped the event from being serialized, so the listener job was never queued. An error message with invalid UTF-8 had the same effect, because Laravel could not encode the queue payload. For `GraphExecutionFailed`, live or replayed, the run ended as stored, and the only sign was the `run-ending event listener failed` log line or a reported error. For `NodeExecutionFailed` and `LlmCallFailed`, the queuing error was thrown from the event dispatch, in place of the node's error or the provider's error. `ToolCallCaptured::$errorMessage` and `RouteFellBack::$error` carry an error text too: with invalid UTF-8 there, the dispatch threw the same encoding error. Both events now replace those bytes when they are built, so a sync listener also gets the replaced text. Their constructor signatures and property types are unchanged.
+- **With phpredis, the Redis stream store lost an event without any sign when Redis rejected or failed its `XADD`.** phpredis returns `false` and does not throw. `RedisStreamStore::append()` now throws, with the Redis error text. With `streaming.errors.store_fatal` off (the default) you get the `Non-fatal stream store write failed` warning; with it on, the run fails.
+- **A process that dies after a run's end is stored, and before its stream frames or its event, no longer leaves them lost** (the crash limit of 0.4.2 and 0.4.3). After the migration, `agenticgraph:executions:expire` repairs them, within the known limits below. A stream store that is down during a run's end is covered the same way.
+- **The Redis stream store works with predis.** Every append failed with `Array to string conversion`, and blocking reads (`streaming.sse.use_blocking_reads`) did not work: predis takes the `XADD` and `XREAD` arguments in another order, and does not add the connection's key prefix to `XREAD`. A blocking read on a predis cluster connection is not supported.
+- **With phpredis, trimming a stream sent an `XTRIM` that Redis rejected.** phpredis takes the `MINID` arguments in another order, so Redis got `XTRIM key MAXLEN ~ MINID`. The events were still removed, by an `XRANGE` and an `XDEL` that followed each rejected call. `RedisStreamStore::truncate()` now sends one `XTRIM key MINID`. This path runs on every append past `streaming.retention.max_events_per_stream`. phpredis 5 cannot send `MINID` and still uses the `XRANGE` and `XDEL` path.
+- **On MySQL and PostgreSQL, an error message or skip reason with invalid UTF-8 no longer stops a run from ending.** The database refused the text, so the `UPDATE` that ends the run failed. The bad bytes are now replaced before they are stored.
+- **A queued resume that pauses again keeps its old interrupt `resolved` when the handler's `resolved()` throws.** The error is passed to `report()`, as in a sync resume. Before, the answered interrupt went back to `pending`, `failed()` was called, and the job failed.
+- **A queued job whose run fails is recorded as a failed job, also when it has tries left.** The retry found the run ended and succeeded, so no failed job was stored. `ExecuteGraphJob`, `ResumeExecutionJob` and `ContinueExecutionJob` now fail through `$this->fail()` when the run is stored as `completed` or `failed`. The exception is a `ContinueExecutionJob` with a resume payload whose run failed and was not ended by an expiry or a skip: its retry reopens the run, so the worker's tries apply. A job whose error leaves the run open is retried as before.
+- **A `GraphExecutionStarted` listener that throws in a non-streaming run no longer leaves the run `running`.** The run is stored as `failed`, `GraphExecutionFailed` fires once, and the caller gets the listener error. A sync run stayed `running` for good, and the retry of a queued job ran the graph again.
+- **Stale sync rows no longer use `--limit` slots in `agenticgraph:executions:expire`.** The command expires only async runs, but it took sync rows as candidates and then skipped them. Enough old stuck sync rows could stop all expiry.
+- **A failed sync resume calls the interrupt handler's `failed()`,** by the rule of a queued resume and with the same two context keys, `error_type` and `message`. The interrupt is `resolved` as `failed` when the run ended. When the resume failed before the run started, it stays `pending` and now has `last_error`. There is no call for a completed run, an expired interrupt or `ExecutionEndedException`.
+- **A successful sync resume calls the interrupt handler's `resolved()` once,** also when the run pauses again, and when a completion listener throws.
+- **An error from the handler's `failed()` is passed to `report()` and no longer replaces the run's error.**
+
+### Behavior changes
+
+- **A queued listener of `GraphExecutionFailed`, `NodeExecutionFailed` or `LlmCallFailed` gets a snapshot of the exception, not the exception,** also with `zend.exception_ignore_args=On` and on the `sync` queue driver. An `instanceof` check for your exception class, or for `RecoveredRunEndException`, `StaleExecutionException` or `InterruptExpiredException`, does not match there. The snapshot is an internal `Throwable` with `getMessage()`, `getCode()`, `getFile()` and `getLine()` of the exception, and two string properties: `class`, the class a sync listener gets, and `originalClass`, the class of the run's error (the same as `class`, except on a replayed run failure). Compare `$event->exception->originalClass`. It has no trace and no previous exception, and no other property of your exception, such as `InterruptExpiredException::$interrupt`. Bytes in the message that are not valid UTF-8 are replaced. A sync listener gets the original exception, as before. A worker on older code cannot read the snapshot, so restart your workers with the deploy, and before a rollback let the queued listener jobs finish.
+- **You may see new failed jobs.** A queued job whose run fails is now recorded as failed, also with tries left. Check your failed job alerts.
+- **A start listener error now ends a non-streaming run.** The row is `failed` and your `GraphExecutionFailed` listeners run. A queued job does not run the graph again.
+- **A failed sync resume calls your interrupt handler's `failed()`, and a successful one calls `resolved()`,** in the caller's process, often an HTTP request. Check that this is safe:
+  - `auth()` and `request()` have values. Tenant setup that your queue middleware does may be missing.
+  - Slow work, such as mail or HTTP calls, delays the response.
+  - Inside your own database transaction, the handler's writes can roll back.
+  - If your controller already handles the resume error, you can now notify twice.
+- **An error from the handler in a sync resume does not reach the caller.** It is passed to `report()`. After a failed resume the caller gets the run's error, and after a successful resume the caller gets the handle. In a queued resume an error from `failed()` is also reported, and never replaces the run's error. A queued resume that completed the run and whose `resolved()` throws behaves as before: the job fails.
+- **Stale sync rows no longer use expiry `--limit` slots.**
+- **A failed Redis append now throws.** With `streaming.errors.store_fatal` off you get a warning. With it on, a run that lost events silently before now fails.
+
+After you migrate:
+
+- **A later pass of `agenticgraph:executions:expire` can fire run end events from the scheduler,** also for failures of sync runs. Your listener then runs with no request, with a plain `State`, and for a run failure with `RecoveredRunEndException` in place of your exception class.
+- **A run end event is claimed just before it is dispatched.** A claim that another process won, or a claim query that fails, delays or suppresses the live event. A failed claim query is passed to `report()`, the run keeps its status, and a later pass fires the event. `InterruptExpired` is held back with its run's `GraphExecutionFailed`.
+- **Stream frames that a non-fatal store error lost are written later,** when the stored stream has no end.
+- **A job's `failed()` writes the end frames of an ended run only when its process owns the end, or the owner's lease has expired.** It fires no event for that run. When it writes them late, it does not repeat a stored `graph_failed`, and it applies the run's event type filter to it.
+- The process that ends a run owns it for `execution.end_repair_grace` seconds and renews that lease during slow writes. A process that lost it writes no more end frames and fires no event. Keep the value more than twice your slowest stream store or broadcast call.
+
+### Upgrade
+
+1. Require `^0.5`. Composer does not move an app on `^0.4` to 0.5. Check the constraints of your packages that depend on the core.
+2. Deploy the code.
+3. Run `php artisan vendor:publish --tag=agenticgraph-migrations`, then `php artisan migrate`. On a large PostgreSQL table, the index build blocks writes while it runs.
+4. Restart all queue workers, Horizon, Octane and schedule workers. **Do this after any rollback too:** each process checks for the columns once.
+5. Schedule `agenticgraph:executions:expire` every minute, also if you only schedule `agenticgraph:interrupt:expire` today or have only sync runs. Without it, nothing is repaired.
+6. Make your failure listeners work with `RecoveredRunEndException`, a replayed state and no request context. In a queued listener of `GraphExecutionFailed`, `NodeExecutionFailed` or `LlmCallFailed`, replace `instanceof` checks on the exception with a comparison of `$event->exception->originalClass`.
+7. Check that the sync use of your interrupt handler is safe.
+8. Check your failed job alerts.
+9. Runs that ended before the upgrade are not repaired. Sync rows already stuck in `running` stay as they are. Check them yourself.
+
+Until you migrate, run ends behave as in 0.4.x, and each pass of the expire command warns (in the log at most once a day). The other 0.5.0 fixes apply.
+
+### Known limits
+
+- **The event is at most once.** A process that dies after the claim, before or during your listeners, loses it. A listener that throws gets no retry, and the later listeners of that event do not run.
+- **A state that a queued listener receives must not hold closures,** or anything else that PHP cannot serialize, such as a PDO connection. The snapshot replaces only the exception. The state and the arrays of an event go into the queue payload as they are, so with a closure there the listener job is not queued.
+- A reopen of a run drops a pending end of the old run.
+- A frame can be written twice if one stream store or broadcast call, or a process pause, lasts more than half of `end_repair_grace`. A database claim cannot protect a write that is already running. Clock differences between hosts reduce this margin.
+- Mixed versions during a deploy are not safe for the repair: a 0.4.x `reopen()` does not clear a marker, so an old event could be replayed. Restart every process before you rely on the repair.
+- A Redis eviction or flush loses earlier events, and the repair does not bring them back. A graph frame that was lost before a stored terminal is not restored.
+- A broadcast client gets no live frame from a repair that finds the terminal already stored, for example after a process that died between the store write and the broadcast. The replay route has the terminal.
+- The repair does not restore your closure filters, the resolution of an interrupt after a completed run or a skip, or the handler's `resolved()`. Such an interrupt can stay `resolving`.
+- A sync process that dies before its run's end is stored leaves a `running` row, which nothing expires.
+- Direct `GraphExecutor::resumeWithInput()` calls do not call the interrupt handler or resolve the interrupt.
+- A queued resume that fails before the run starts, with `resume_tries` above 1, records no failed job. The first attempt sets the interrupt back to `pending`, and the retry does nothing. The run has not ended, so you can resume it again.
+- The Redis stream store has no blocking reads (`streaming.sse.use_blocking_reads`) on a predis cluster connection.
+- A recovery job that your app dispatches (a `ContinueExecutionJob` with a resume payload) can store a failed `execution_terminal` before a completed one on the same stream: the first attempt ends the stream as failed, and a retry that reopens the run adds its own end.
+
 ## 0.4.3 - 2026-11-29
 
 A run-ending event listener that throws no longer hides an error, changes an ended run or leaves a worker in a bad state. No migration, config or public signature change. The run-ending events are `GraphExecutionCompleted`, `GraphExecutionFailed`, `GraphExecutionSkipped` and `InterruptExpired`.

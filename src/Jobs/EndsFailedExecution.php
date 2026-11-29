@@ -18,6 +18,7 @@ use Shahzad\AgenticGraph\Execution\ExecutionStore;
 use Shahzad\AgenticGraph\Execution\GraphExecutor;
 use Shahzad\AgenticGraph\Execution\LoopMetadata;
 use Shahzad\AgenticGraph\Execution\RunEndEvent;
+use Shahzad\AgenticGraph\Execution\RunEndMarker;
 use Shahzad\AgenticGraph\Execution\StreamingMode;
 use Shahzad\AgenticGraph\Graph\Graph;
 use Shahzad\AgenticGraph\State\State;
@@ -98,7 +99,9 @@ trait EndsFailedExecution
             return; // No row, stream event or failure event for a deleted run.
         }
 
-        $changed = app(ExecutionRepository::class)->failed($executionId, $e->getMessage());
+        $hasFrames = $streamId !== null && $streaming !== null && $streaming !== StreamingMode::NONE;
+        $replay = RunEndMarker::replay($rootSpanId, $e, $hasFrames ? $streamId : null, $streaming?->value, $fallbackSeq ?? 0);
+        $changed = ExecutionRepository::withEndMarker($executionId, $replay, fn () => app(ExecutionRepository::class)->failed($executionId, $e->getMessage()));
         // The job failed after the run completed (a completion listener, or a timeout inside one): the run stays
         // completed, with no failed frames, and the caller's part of a failed end does not apply.
         if (! $changed && app(ExecutionRepository::class)->getStatus($executionId) === 'completed') {
@@ -108,16 +111,25 @@ trait EndsFailedExecution
 
         // A frame error is kept until the event has fired, which no later call would do.
         $frameError = null;
-        if ($streamId !== null && $streaming !== null && $streaming !== StreamingMode::NONE) {
+        if ($hasFrames) {
             try {
-                // A skipped run's frames are written as the skip path writes them.
-                $skipped = app(ExecutionRepository::class)->endedBySkip($executionId);
-                $this->appendFailedTerminalIfMissing(
-                    $skipped ? new QueuedRunSkippedException($executionId) : $e,
-                    $executionId, $stateData, $streamId, $streaming, $executionOptions ?? new ExecutionOptions, $fallbackSeq,
-                    $skipped ? QueuedRunSkippedException::REASON : null,
-                    reasonOnTerminal: $skipped,
-                );
+                // For a run that had already ended, its end marker says whether this process writes the frames: never
+                // while another one holds them. With no marker they are written as before.
+                $marker = $changed ? null : app(ExecutionRepository::class)->claimEndFrames($executionId);
+                if ($marker !== false) {
+                    // A skipped run's frames are written as the skip path writes them.
+                    $skipped = app(ExecutionRepository::class)->endedBySkip($executionId);
+                    $stored = $this->appendFailedTerminalIfMissing(
+                        $skipped ? new QueuedRunSkippedException($executionId) : $e,
+                        $executionId, $stateData, $streamId, $streaming, $executionOptions ?? new ExecutionOptions, $fallbackSeq,
+                        $skipped ? QueuedRunSkippedException::REASON : null,
+                        reasonOnTerminal: $skipped,
+                        late: $marker === true,
+                    );
+                    if ($stored && $marker === true) {
+                        RunEndMarker::framesDone($executionId); // Frames only: a pending event is left to a later pass.
+                    }
+                }
             } catch (\Throwable $caught) {
                 $frameError = $caught;
             }
@@ -134,12 +146,12 @@ trait EndsFailedExecution
     }
 
     /**
-     * For an error that left a run which is stored as completed: a retry would find the run ended and succeed, so the
-     * job is failed now, whatever its tries. The caller then throws the error.
+     * For an error that left a run which is stored as ended, completed or failed: a retry would find the run ended and
+     * succeed, so the job is failed now, whatever its tries. The caller then throws the error.
      */
-    protected function failJobOfCompletedRun(string $executionId, \Throwable $e): void
+    protected function failJobOfEndedRun(string $executionId, \Throwable $e): void
     {
-        if (rescue(fn () => app(ExecutionRepository::class)->getStatus($executionId), null, false) === 'completed') {
+        if (rescue(fn () => app(ExecutionRepository::class)->hasEnded($executionId), false, false)) {
             $this->failJob($e);
         }
     }
@@ -247,20 +259,24 @@ trait EndsFailedExecution
         }
 
         $repo = app(ExecutionRepository::class);
-        $changed = $repo->skipped($executionId, $reason);
+        // Read before the update: the marker it writes needs the stream values.
+        $record = app(ExecutionStore::class)->get($executionId);
+        $options = $record !== null ? $record->executionOptions ?? new ExecutionOptions : new ExecutionOptions;
+        $streaming ??= $options->streaming;
+        if ($streaming === StreamingMode::AUTO) {
+            $streaming = app(GraphExecutor::class)->resolveStreamingMode($options);
+        }
+        $streamId = $record->streamId ?? $streamId;
+        $skipError = new QueuedRunSkippedException($executionId);
+        $replay = RunEndMarker::replay(error: $skipError, streamId: $streamId, streaming: $streaming->value, seq: $fallbackSeq ?? 0, reason: $reason);
+
+        $changed = ExecutionRepository::withEndMarker($executionId, $replay, fn () => $repo->skipped($executionId, $reason));
         $onEnded?->__invoke(); // The caller's own part of the end, stored before the event fires.
         $frameError = null;
         if ($changed) {
-            $record = app(ExecutionStore::class)->get($executionId);
-            $options = $record !== null ? $record->executionOptions ?? new ExecutionOptions : new ExecutionOptions;
-            $streaming ??= $options->streaming;
-            if ($streaming === StreamingMode::AUTO) {
-                $streaming = app(GraphExecutor::class)->resolveStreamingMode($options);
-            }
-            $streamId = $record->streamId ?? $streamId;
             if ($streamId !== null && $streaming !== StreamingMode::NONE) {
                 try {
-                    $this->appendFailedTerminalIfMissing(new QueuedRunSkippedException($executionId), $executionId, State::toStoragePayload($state), $streamId, $streaming, $options, $fallbackSeq, QueuedRunSkippedException::REASON, reasonOnTerminal: true);
+                    $this->appendFailedTerminalIfMissing($skipError, $executionId, State::toStoragePayload($state), $streamId, $streaming, $options, $fallbackSeq, QueuedRunSkippedException::REASON, reasonOnTerminal: true);
                 } catch (\Throwable $caught) {
                     $frameError = $caught;
                 }
@@ -290,7 +306,12 @@ trait EndsFailedExecution
     }
 
     /**
+     * Writes graph_failed and the failed terminal, unless the stream has its end. Each write is made only while this
+     * process owns the run's end (RunEndMarker). True when the stored stream has its end; the marker is told so.
+     *
      * @param  array<string, mixed>  $stateData
+     * @param  bool  $late  writing for an end that was stored earlier: a stored graph frame is not written again, and the
+     *                      run's event type filter applies to it, as it did live. The terminal is always written.
      */
     private function appendFailedTerminalIfMissing(
         \Throwable $e,
@@ -302,60 +323,102 @@ trait EndsFailedExecution
         ?int $fallbackSeq,
         ?string $reason = null,
         bool $reasonOnTerminal = false,
-    ): void {
+        bool $late = false,
+    ): bool {
+        $error = StreamEventEnvelope::clientError($e);
+        $withReason = $reason !== null ? $error + ['reason' => $reason] : $error; // reason is optional, e.g. interrupt_expired
+
+        // A skip also names itself on the terminal and stream_close: a broadcast client gets no graph_failed live.
+        return $this->appendEndIfMissing(
+            $executionId, $streamId, $streaming, $executionOptions, $fallbackSeq, $late,
+            StreamLifecycleEventTypes::GRAPH_FAILED, $withReason,
+            StreamTerminalStatus::FAILED, $stateData, $reasonOnTerminal ? $withReason : $error,
+        );
+    }
+
+    /**
+     * The end frames of a run whose end is stored: the graph frame and the execution_terminal, of what the stream does
+     * not have yet. See appendFailedTerminalIfMissing(), which says when each write is made and what true means.
+     *
+     * @param  array<string, mixed>  $graphPayload
+     * @param  array<string, mixed>  $stateData
+     * @param  array<string, mixed>|null  $meta  of the terminal and of stream_close
+     */
+    private function appendEndIfMissing(
+        string $executionId,
+        string $streamId,
+        StreamingMode $streaming,
+        ExecutionOptions $executionOptions,
+        ?int $fallbackSeq,
+        bool $late,
+        string $graphType,
+        array $graphPayload,
+        StreamTerminalStatus $status,
+        array $stateData,
+        ?array $meta,
+    ): bool {
         // execution_terminal is always the last stored event, so checking the last one is enough.
-        // An `interrupted` terminal ends only the run before a resume, not the execution.
         $store = app(StreamStoreInterface::class);
         $lastSeq = $store->lastSeq($streamId);
-        if ($lastSeq !== null) {
-            foreach ($store->readFrom($streamId, $lastSeq, 1) as $last) {
-                $payload = $last->payload();
-                $status = is_array($payload) ? ($payload['status'] ?? null) : null;
-                if ($last->type() === StreamEventEnvelope::TYPE_EXECUTION_TERMINAL && $status !== StreamTerminalStatus::INTERRUPTED->value) {
-                    return;
-                }
-            }
+        $last = RunEndMarker::lastEvent($store, $streamId, $lastSeq);
+        if (RunEndMarker::endsStream($last)) {
+            RunEndMarker::framesStored($executionId);
+
+            return true;
         }
 
+        $floor = (int) (RunEndMarker::data($executionId)['seq'] ?? 0); // an empty or trimmed store must not restart lower
         $session = new StreamSession(
             streamId: $streamId,
             executionId: $executionId,
             options: StreamOptions::fromExecution($executionOptions, delivery: $streaming->value),
             startedAtUnix: time(),
-            seq: $lastSeq ?? $fallbackSeq ?? 0,
+            seq: max($lastSeq ?? $fallbackSeq ?? 0, $floor),
         );
-        $error = StreamEventEnvelope::clientError($e);
-        $withReason = $reason !== null ? $error + ['reason' => $reason] : $error; // reason is optional, e.g. interrupt_expired
-        // A skip also names itself on the terminal and stream_close: a broadcast client gets no graph_failed live.
-        $closing = $reasonOnTerminal ? $withReason : $error;
 
-        $store->append(new StreamEventImpl(
-            $streamId,
-            $executionId,
-            null,
-            null,
-            null,
-            StreamLifecycleEventTypes::GRAPH_FAILED,
-            $withReason,
-            ++$session->seq,
-            null,
-            new \DateTimeImmutable,
-        ));
-        $terminal = StreamEventEnvelope::executionTerminal(
-            $session,
-            StreamTerminalStatus::FAILED,
-            $stateData,
-            $closing,
-        )->toStreamEvent();
+        $filter = $executionOptions->eventTypeFilter;
+        $graphFrame = ! $late || ! (
+            in_array($last?->type(), [StreamLifecycleEventTypes::GRAPH_COMPLETE, StreamLifecycleEventTypes::GRAPH_FAILED], true)
+            || (is_array($filter) && ! in_array($graphType, $filter, true))
+        );
+        if ($graphFrame) {
+            if (! RunEndMarker::mayWrite($executionId)) {
+                return false;
+            }
+            $store->append(new StreamEventImpl(
+                $streamId,
+                $executionId,
+                null,
+                null,
+                null,
+                $graphType,
+                $graphPayload,
+                ++$session->seq,
+                null,
+                new \DateTimeImmutable,
+            ));
+        }
+        $terminal = StreamEventEnvelope::executionTerminal($session, $status, $stateData, $meta)->toStreamEvent();
+        if (! RunEndMarker::mayWrite($executionId)) {
+            return false;
+        }
         $store->append($terminal);
+        RunEndMarker::framesStored($executionId);
 
         // The terminal is stored; the live terminal and close are best effort, so a broadcaster that is down
-        // (for example Reverb) does not stop the failure from being recorded.
+        // (for example Reverb) does not stop the end from being recorded.
         if ($streaming === StreamingMode::BROADCAST) {
             try {
                 $sink = app(StreamSinkFactory::class)->broadcastSink($streamId);
-                $sink->emit($terminal);
-                $sink->close(StreamStatus::ERROR, $closing + ['final_state' => $stateData]);
+                if (RunEndMarker::mayWrite($executionId)) {
+                    $sink->emit($terminal);
+                }
+                if (RunEndMarker::mayWrite($executionId)) {
+                    $sink->close(
+                        $status === StreamTerminalStatus::COMPLETED ? StreamStatus::SUCCESS : StreamStatus::ERROR,
+                        ($meta ?? []) + ['final_state' => $stateData],
+                    );
+                }
             } catch (\Throwable $broadcastError) {
                 Log::warning('AgenticGraph: stream close broadcast failed', [
                     'execution_id' => $executionId,
@@ -365,5 +428,7 @@ trait EndsFailedExecution
                 ]);
             }
         }
+
+        return true;
     }
 }

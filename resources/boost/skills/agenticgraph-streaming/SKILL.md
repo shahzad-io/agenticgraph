@@ -142,7 +142,8 @@ Docs: `/docs/streaming`, `/docs/stream-limitations`
 - Since 0.2.8 the end events (`graph_complete` or `graph_failed`, then `execution_terminal`) are written before the `GraphExecutionCompleted` and `GraphExecutionFailed` listeners run, so a slow listener or trace export does not delay the client, and the end events are always written. Since core 0.4.3, on completion each of the two is tried on its own and `GraphExecutionCompleted` still fires when one fails; the run stays `completed` and the error then fails the job or reaches the caller.
 - A `queued` execution older than `AGENTICGRAPH_EXECUTION_QUEUED_TIMEOUT` (300 s) is failed. A `running` one with no progress for longer than `max(AGENTICGRAPH_EXECUTION_TIMEOUT, AGENTICGRAPH_RESUME_TIMEOUT)` plus `AGENTICGRAPH_EXECUTION_STALE_GRACE` (60 s) is failed; with `AGENTICGRAPH_EXECUTION_TIMEOUT` at 0 the limit is `AGENTICGRAPH_EXECUTION_STALE_RUNNING_AFTER` (900 s). Each finished node counts as progress. Interrupted and sync executions are never touched.
 - Since core 0.4.2 both expire commands store the end first (the run row, and for `agenticgraph:interrupt:expire` the interrupt), then write the stream frames, then fire the events. A listener that throws is logged and passed to `report()`, the run stays ended and is not tried again, and the command goes on. Do not use a listener exception to stop or retry an expiry. See "Task: listen to lifecycle events" in the `agenticgraph-core` skill.
-- Schedule it every minute, next to `agenticgraph:interrupt:expire`:
+- Since core 0.5.0 (after its migration) the same command repairs run ends of every mode. When a process stops after a run's end is stored, or the stream store is down at that moment, a later pass writes the missing end events (only `execution_terminal` when `graph_complete` or `graph_failed` is the last stored event), above the sequence numbers the run had, then fires the run end event at most once. A broadcast stream also gets the live terminal and `stream_close`, best effort. A repair waits for `AGENTICGRAPH_EXECUTION_END_REPAIR_GRACE` (60 s). Ends older than `AGENTICGRAPH_EXECUTION_END_REPAIR_MAX_AGE` (86400 s) are dropped, and frames are not written past the store's lifetime (the Redis ttl, or the retention age of the database store).
+- Schedule it every minute, next to `agenticgraph:interrupt:expire`, also when you have only sync runs:
 
 ```php
 // routes/console.php
@@ -200,7 +201,8 @@ AGENTICGRAPH_QUEUE_NAME=agenticgraph
 ```
 
 - `STREAM_STORE_DRIVER` is `redis` (default) or `database` (the `stream_events` table from the package migrations).
-- Store write errors are not fatal unless `AGENTICGRAPH_STREAM_STORE_FATAL=true`. Transport errors are fatal by default.
+- Store write errors are not fatal unless `AGENTICGRAPH_STREAM_STORE_FATAL=true`. Transport errors are fatal by default. Since core 0.5.0 a rejected Redis write always counts as an error; up to 0.4.3 phpredis lost the event with no sign.
+- The Redis store works with phpredis and, since core 0.5.0, with predis. A predis cluster connection has no blocking reads (`streaming.sse.use_blocking_reads`).
 - "No events" checklist: store driver set, migrations run, `php artisan queue:work --queue=agenticgraph` on the same connection as `AGENTICGRAPH_QUEUE_CONNECTION`, one connect per transport. A run stuck in `queued` with no worker is failed by `agenticgraph:executions:expire` (scheduled).
 
 Docs: `/docs/stream-transports`, `/docs/stream-limitations`
@@ -301,7 +303,7 @@ Docs: `/docs/guide-testing`
 6. `streamEvent()` in a graph started with `run()`; nothing is emitted.
 7. A stream URL built by hand without `token`, or a signed URL that covers `cursor` or `token`: every request or reconnect gets a 403.
 8. Expecting the exception message in the browser. It is generic unless `AGENTICGRAPH_STREAM_EXPOSE_ERROR_DETAILS=true`; read the stored execution `error` or the logs.
-9. `agenticgraph:executions:expire` not scheduled, so a run without a worker never ends and the stream stays quiet.
+9. `agenticgraph:executions:expire` not scheduled, so a run without a worker never ends and the stream stays quiet, and no run end is repaired.
 10. Custom events with a raw `EventSource` and no `?custom_events=wrap`: they arrive under your own event names, which `onmessage` never sees.
 
 Docs: `/docs/streaming`, `/docs/stream-limitations`

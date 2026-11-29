@@ -15,6 +15,7 @@ use Shahzad\AgenticGraph\Execution\ExecutionOptions;
 use Shahzad\AgenticGraph\Execution\ExecutionRepository;
 use Shahzad\AgenticGraph\Execution\ExecutionStore;
 use Shahzad\AgenticGraph\Execution\InterruptRecord;
+use Shahzad\AgenticGraph\Execution\RunEndMarker;
 use Shahzad\AgenticGraph\Execution\StreamingMode;
 use Shahzad\AgenticGraph\Jobs\EndsFailedExecution;
 
@@ -31,16 +32,22 @@ use Shahzad\AgenticGraph\Jobs\EndsFailedExecution;
  * execution_terminal, GraphExecutionFailed with a reason, and a final trace segment on the original root span. A
  * stream write or a listener that throws there is reported; the run stays failed and the command goes on.
  *
+ * Then the repair pass, for ends of any mode and any writer whose process stopped, or could not write, after the end
+ * was stored (see RunEndMarker): the stream frames that are missing, then the run end event, at most once, with
+ * replayed content (RecoveredRunEndException). It has its own --limit budget, drops ends past
+ * execution.end_repair_max_age, and needs the end marker migration; without it each pass warns.
+ *
  * ponytail: a single queued branch job (ExecuteNodeJob) that outlives timeout + grace without completing a node
  * reads as dead; give those jobs a $timeout from execution.timeout if that matters.
  */
 class ExecutionsExpireCommand extends Command
 {
     use EndsFailedExecution;
+    use RepairsRunEnds;
 
-    protected $signature = 'agenticgraph:executions:expire {--limit=500 : Most executions to expire in one run}';
+    protected $signature = 'agenticgraph:executions:expire {--limit=500 : Most executions to expire, and most run ends to repair, in one run}';
 
-    protected $description = 'Fail queued executions no worker picked up and running executions whose worker died';
+    protected $description = 'Fail queued executions no worker picked up and running executions whose worker died, and repair run ends';
 
     private int $queuedAfter = 300;
 
@@ -51,9 +58,12 @@ class ExecutionsExpireCommand extends Command
         $this->queuedAfter = max(1, (int) config('agenticgraph.execution.queued_timeout', 300));
         $this->runningAfter = $this->runningThreshold();
 
+        app(ExecutionRepository::class)->hasEndMarker(); // checked before any expiry transaction
+
+        $limit = max(1, (int) $this->option('limit'));
         $due = $this->staleQuery()
             ->orderBy('id')
-            ->limit(max(1, (int) $this->option('limit')))
+            ->limit($limit)
             ->pluck('id');
 
         $expired = 0;
@@ -61,6 +71,7 @@ class ExecutionsExpireCommand extends Command
             try {
                 $announce = DB::transaction(fn (): ?\Closure => $this->expire((string) $executionId));
             } catch (\Throwable $e) {
+                RunEndMarker::forget((string) $executionId); // the marker was rolled back with the end
                 Log::error('AgenticGraph: execution expiry failed, left as is', [
                     'execution_id' => (string) $executionId,
                     'error_type' => $e::class,
@@ -77,6 +88,7 @@ class ExecutionsExpireCommand extends Command
         }
 
         $this->info("Expired {$expired} execution(s).");
+        $this->repairRunEnds($limit);
 
         return self::SUCCESS;
     }
@@ -106,12 +118,15 @@ class ExecutionsExpireCommand extends Command
         $queuedCut = now()->subSeconds($this->queuedAfter);
         $runningCut = now()->subSeconds($this->runningAfter);
 
-        return DB::table('agenticgraph_executions')->where(function (Builder $query) use ($queuedCut, $runningCut): void {
-            $query->where(fn (Builder $queued) => $queued->where('status', 'queued')->where('created_at', '<=', $queuedCut))
-                ->orWhere(fn (Builder $running) => $running->where('status', 'running')
-                    ->where('started_at', '<=', $runningCut)
-                    ->where('updated_at', '<=', $runningCut));
-        });
+        // Only async runs expire. Filtered here too, so that stale sync rows take no --limit slot.
+        return DB::table('agenticgraph_executions')
+            ->where('execution_options->mode', ExecutionMode::ASYNC->value)
+            ->where(function (Builder $query) use ($queuedCut, $runningCut): void {
+                $query->where(fn (Builder $queued) => $queued->where('status', 'queued')->where('created_at', '<=', $queuedCut))
+                    ->orWhere(fn (Builder $running) => $running->where('status', 'running')
+                        ->where('started_at', '<=', $runningCut)
+                        ->where('updated_at', '<=', $runningCut));
+            });
     }
 
     /**
@@ -156,7 +171,9 @@ class ExecutionsExpireCommand extends Command
         $rootSpanId ??= $this->interruptedRootSpanId($executionId);
 
         $error = new StaleExecutionException($executionId, $reason, $seconds);
-        if (! $this->failExpiredExecution($error, $executionId, $reason)) {
+        $hasFrames = $record->streamId !== null && $streaming !== StreamingMode::NONE;
+        $replay = RunEndMarker::replay($rootSpanId, $error, $hasFrames ? $record->streamId : null, $streaming->value, reason: $reason, staleSeconds: $seconds);
+        if (! ExecutionRepository::withEndMarker($executionId, $replay, fn () => $this->failExpiredExecution($error, $executionId, $reason))) {
             return null;
         }
 

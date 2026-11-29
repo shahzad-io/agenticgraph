@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace Shahzad\AgenticGraph\Execution;
 
 use Illuminate\Database\DatabaseManager;
+use Illuminate\Database\Query\Builder;
+use Illuminate\Support\Carbon;
 use Psr\Log\LoggerInterface;
 use Shahzad\AgenticGraph\Exceptions\ExecutionEndedException;
 use Shahzad\AgenticGraph\Tracing\InstrumentationGate;
@@ -28,6 +30,9 @@ class ExecutionRepository implements ExecutionStore
 
     /** @var array<string, true> the queued runs this process is executing now, see asQueuedRun() */
     private static array $queuedRuns = [];
+
+    /** @var array<string, array<string, mixed>> the replay data of the ends being stored now, see withEndMarker() */
+    private static array $endReplays = [];
 
     /**
      * Valid state transitions for execution lifecycle
@@ -70,6 +75,116 @@ class ExecutionRepository implements ExecutionStore
     }
 
     /**
+     * While $end runs, the UPDATE of completed(), failed() or skipped() that ends $id also writes the end marker, with
+     * $replay (RunEndMarker::replay()). Only for an end whose run end event the caller fires. Without the marker columns
+     * nothing is added.
+     *
+     * @internal
+     *
+     * @template TResult
+     *
+     * @param  array<string, mixed>  $replay
+     * @param  \Closure(): TResult  $end
+     * @return TResult
+     */
+    public static function withEndMarker(string $id, array $replay, \Closure $end): mixed
+    {
+        $previous = self::$endReplays[$id] ?? null;
+        self::$endReplays[$id] = $replay;
+        try {
+            return $end();
+        } finally {
+            if ($previous !== null) {
+                self::$endReplays[$id] = $previous;
+            } else {
+                unset(self::$endReplays[$id]);
+            }
+        }
+    }
+
+    /**
+     * True when the end marker columns exist. Call it before a transaction that ends a run.
+     *
+     * @internal
+     */
+    public function hasEndMarker(): bool
+    {
+        return RunEndMarker::available($this->db, $this->table);
+    }
+
+    /**
+     * Takes over the expired lease of an ended run's marker, see RunEndMarker::takeOver().
+     *
+     * @internal
+     *
+     * @param  array<string, mixed>  $data
+     */
+    public function takeOverEnd(string $id, string $seen, array $data): bool
+    {
+        return RunEndMarker::takeOver($id, $seen, $data, $this->executionsQuery(...));
+    }
+
+    /**
+     * Asks the marker who writes the frames of an ended run, see RunEndMarker::claimFrames(). Null also without the
+     * marker columns.
+     *
+     * @internal
+     */
+    public function claimEndFrames(string $id): ?bool
+    {
+        return $this->hasEndMarker() ? RunEndMarker::claimFrames($id, $this->executionsQuery(...)) : null;
+    }
+
+    /**
+     * The ends the repair pass can take now, see RunEndMarker::due(). None without the marker columns.
+     *
+     * @internal
+     *
+     * @return array<int, object{id: string, end_claim: string, end_pending: string}>
+     */
+    public function dueEnds(int $limit): array
+    {
+        return $this->hasEndMarker() ? RunEndMarker::due($this->executionsQuery(...), $limit) : [];
+    }
+
+    /**
+     * The row of a run, as the repair pass reads it after it took over the end.
+     *
+     * @internal
+     */
+    public function endRow(string $id): ?\stdClass
+    {
+        return InstrumentationGate::internal(fn () => $this->executionsQuery()->useWritePdo()->where('id', $id)->first());
+    }
+
+    private function executionsQuery(): Builder
+    {
+        return $this->db->table($this->table);
+    }
+
+    /** @return array{}|array{end_claim: string, end_pending_at: Carbon, end_pending: string} for the UPDATE that ends $id */
+    private function newEndMarker(string $id, string $outcome): array
+    {
+        $replay = self::$endReplays[$id] ?? null;
+
+        return $replay !== null && $this->hasEndMarker() ? RunEndMarker::create($replay, $outcome) : [];
+    }
+
+    /** @param  array{}|array{end_claim: string, end_pending_at: Carbon, end_pending: string}  $marker */
+    private function holdEndMarker(string $id, array $marker): void
+    {
+        if ($marker !== []) {
+            RunEndMarker::hold($id, $marker, $this->executionsQuery(...));
+        }
+    }
+
+    /** @return array<string, null> what an UPDATE that brings a run back adds to drop an earlier end's marker */
+    private function noEndMarker(): array
+    {
+        return $this->hasEndMarker() ? RunEndMarker::cleared() : [];
+    }
+
+    /**
      * True inside asQueuedRun() when the row is gone: the coordinator stops and writes nothing.
      *
      * @internal
@@ -109,7 +224,9 @@ class ExecutionRepository implements ExecutionStore
             return; // The dispatch wrote this row; a missing one was deleted and stays deleted.
         }
 
-        InstrumentationGate::internal(fn () => $this->db->transaction(function () use ($id, $graphName, $initialState, $streamId, $executionOptions, $rootSpanId) {
+        $noEndMarker = $this->noEndMarker(); // before the transaction
+
+        InstrumentationGate::internal(fn () => $this->db->transaction(function () use ($id, $graphName, $initialState, $streamId, $executionOptions, $rootSpanId, $noEndMarker) {
             $payload = [
                 'graph_name' => $graphName,
                 'status' => 'queued',
@@ -121,7 +238,7 @@ class ExecutionRepository implements ExecutionStore
                 'stream_id' => $streamId,
                 'updated_at' => now(),
                 'created_at' => now(),
-            ];
+            ] + $noEndMarker;
             if ($executionOptions !== null) {
                 // The trace's root span id rides along in the options JSON, so a run that never finishes can still
                 // end its trace on the original root (agenticgraph:executions:expire). fromStored() ignores it.
@@ -132,6 +249,7 @@ class ExecutionRepository implements ExecutionStore
             }
             $this->db->table($this->table)->updateOrInsert(['id' => $id], $payload);
         }));
+        RunEndMarker::forget($id);
 
         if ((bool) config('agenticgraph.logging.enabled', true)) {
             $this->logger->debug('Execution queued', [
@@ -151,7 +269,7 @@ class ExecutionRepository implements ExecutionStore
         ?string $streamId = null,
         ?ExecutionOptions $executionOptions = null
     ): bool {
-        return InstrumentationGate::internal(fn () => $this->db->transaction(function () use ($id, $graphName, $initialState, $streamId, $executionOptions): bool {
+        $started = InstrumentationGate::internal(fn () => $this->db->transaction(function () use ($id, $graphName, $initialState, $streamId, $executionOptions): bool {
             // Verify the record exists and get current status with lock
             $current = $this->db->table($this->table)
                 ->where('id', $id)
@@ -229,6 +347,11 @@ class ExecutionRepository implements ExecutionStore
 
             return true;
         })) === true;
+        if ($started) {
+            RunEndMarker::forget($id);
+        }
+
+        return $started;
     }
 
     /**
@@ -240,6 +363,7 @@ class ExecutionRepository implements ExecutionStore
     public function completed(string $id, array $finalState, float $duration): bool
     {
         $current = $this->getStatus($id);
+        $marker = $this->newEndMarker($id, 'completed');
         $updated = InstrumentationGate::internal(fn () => $this->db->table($this->table)
             ->where('id', $id)
             ->whereNotIn('status', ['completed', 'failed'])
@@ -249,7 +373,10 @@ class ExecutionRepository implements ExecutionStore
                 'duration' => $duration,
                 'completed_at' => now(),
                 'updated_at' => now(),
-            ])) > 0;
+            ] + $marker)) > 0;
+        if ($updated) {
+            $this->holdEndMarker($id, $marker);
+        }
         // A row that does not exist has nothing to protect (a handle-only run); only an ended row, or the deleted row
         // of a queued run, is refused.
         $ok = $updated || ($current === null && ! isset(self::$queuedRuns[$id]));
@@ -268,7 +395,9 @@ class ExecutionRepository implements ExecutionStore
      */
     public function failed(string $id, string $error): bool
     {
-        $updated = InstrumentationGate::internal(fn () => $this->db->transaction(function () use ($id, $error) {
+        $marker = $this->newEndMarker($id, 'failed'); // before the transaction
+
+        $updated = InstrumentationGate::internal(fn () => $this->db->transaction(function () use ($id, $error, $marker) {
             $current = $this->db->table($this->table)
                 ->where('id', $id)
                 ->lockForUpdate()
@@ -303,10 +432,13 @@ class ExecutionRepository implements ExecutionStore
             // Conditional too: a database that ignores lockForUpdate() (SQLite) still lets only one call end the run.
             return $this->db->table($this->table)->where('id', $id)->whereNotIn('status', ['completed', 'failed'])->update([
                 'status' => 'failed',
-                'error' => $error,
+                'error' => mb_scrub($error, 'UTF-8'), // MySQL and PostgreSQL refuse a bad byte, and the run would not end
                 'updated_at' => now(),
-            ]) > 0;
+            ] + $marker) > 0;
         }));
+        if ($updated === true) {
+            $this->holdEndMarker($id, $marker);
+        }
 
         if ($updated && (bool) config('agenticgraph.logging.enabled', true)) {
             $this->logger->error('Execution failed', [
@@ -384,11 +516,13 @@ class ExecutionRepository implements ExecutionStore
      */
     public function skipped(string $id, string $reason): bool
     {
+        $marker = $this->newEndMarker($id, 'skipped');
         $updated = InstrumentationGate::internal(fn () => $this->db->table($this->table)
             ->where('id', $id)
             ->whereNotIn('status', ['completed', 'failed'])
-            ->update(['status' => 'failed', 'error' => 'Skipped: '.$reason, 'updated_at' => now()])) > 0;
+            ->update(['status' => 'failed', 'error' => mb_scrub('Skipped: '.$reason, 'UTF-8'), 'updated_at' => now()] + $marker)) > 0;
         if ($updated) {
+            $this->holdEndMarker($id, $marker);
             $this->markEndedBySkip($id);
         }
 
@@ -422,11 +556,13 @@ class ExecutionRepository implements ExecutionStore
             return false;
         }
 
+        $noEndMarker = $this->noEndMarker(); // a pending end of the old run is dropped
         $reopened = InstrumentationGate::internal(fn () => $this->db->table($this->table)
             ->where('id', $id)
             ->whereIn('status', ['completed', 'failed'])
-            ->update(['status' => 'running', 'error' => null, 'completed_at' => null, 'updated_at' => now()])) > 0;
+            ->update(['status' => 'running', 'error' => null, 'completed_at' => null, 'updated_at' => now()] + $noEndMarker)) > 0;
         if ($reopened) {
+            RunEndMarker::forget($id);
             $this->mergeOptions($id, [self::ENDED_BY_KEY => null, self::ENDED_REASON_KEY => null]);
         }
 

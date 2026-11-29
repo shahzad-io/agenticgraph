@@ -15,10 +15,12 @@ use Shahzad\AgenticGraph\Contracts\RouterInterface;
 use Shahzad\AgenticGraph\Contracts\StateContract;
 use Shahzad\AgenticGraph\Events\GraphExecutionCompleted;
 use Shahzad\AgenticGraph\Events\GraphExecutionFailed;
+use Shahzad\AgenticGraph\Exceptions\StaleExecutionException;
 use Shahzad\AgenticGraph\Execution\ExecutionMode;
 use Shahzad\AgenticGraph\Execution\ExecutionOptions;
 use Shahzad\AgenticGraph\Execution\ExecutionRepository;
 use Shahzad\AgenticGraph\Execution\GraphExecutor;
+use Shahzad\AgenticGraph\Execution\RunEndMarker;
 use Shahzad\AgenticGraph\Execution\StreamingMode;
 use Shahzad\AgenticGraph\Facades\AgenticGraph;
 use Shahzad\AgenticGraph\Graph\GraphBuilder;
@@ -750,6 +752,18 @@ it('does not let a throwing listener hold the --limit slot, so the next stuck ru
     ]);
 });
 
+it('does not let an older stale sync row hold the --limit slot', function (string $status) {
+    $sync = staleRun('stale-sync-slot', $status, 2000, mode: ExecutionMode::SYNC);
+    $async = staleRun('stale-async-slot', $status, 1000);
+    expect($sync['id'] < $async['id'])->toBeTrue(); // the command takes candidates in id order
+
+    Artisan::call('agenticgraph:executions:expire', ['--limit' => 1]);
+
+    expect(trim(Artisan::output()))->toBe('Expired 1 execution(s).')
+        ->and(staleStatus($async['id']))->toBe('failed')
+        ->and(staleStatus($sync['id']))->toBe($status);
+})->with(['queued', 'running']);
+
 it('keeps the stream and the row in agreement when the listener throws', function (string $store) {
     useStreamStoreDriver($store);
     Exceptions::fake();
@@ -795,8 +809,7 @@ it('gives one event when a second pass overlaps the first', function () {
     Event::assertDispatchedTimes(GraphExecutionFailed::class, 1);
 });
 
-// Known gap: nothing repairs this yet. Change this test when a later release does.
-it('leaves a stream with no end when the process dies after the commit and before the stream write', function (StreamingMode $streaming) {
+it('repairs the stream and fires the event when the process dies after the commit and before the stream write', function (StreamingMode $streaming) {
     $app = frameRecorder();
     $live = frameRecorder();
     useStreamBroadcaster($app, $live);
@@ -812,21 +825,29 @@ it('leaves a stream with no end when the process dies after the commit and befor
     });
 
     Artisan::call('agenticgraph:executions:expire');
-    $next = staleExpirePass([$run]); // the next scheduled pass
+    $leased = staleExpirePass([$run]); // the next scheduled pass: the dead process still holds the lease
 
     expect($crashed)->toBeTrue()
-        ->and($next)->toBe(['Expired 0 execution(s).', ['failed']])
+        ->and($leased)->toBe(['Expired 0 execution(s).', ['failed']])
         ->and(staleTypes($run['stream_id']))->toBe([]);
     Event::assertNotDispatched(GraphExecutionFailed::class);
 
-    // What a client gets. SSE: no event and no terminal, only the planned reconnect, so it connects again and again.
+    RunEndMarker::reset(); // the dead process held it in memory
+    Carbon::setTestNow(now()->addSeconds(61));
+
+    expect(staleExpirePass([$run]))->toBe(["Expired 0 execution(s).\nRepaired 1 run end(s).", ['failed']])
+        ->and(staleExpirePass([$run]))->toBe(['Expired 0 execution(s).', ['failed']])
+        ->and(staleTypes($run['stream_id']))->toBe(['graph_failed', 'execution_terminal']);
+    Event::assertDispatchedTimes(GraphExecutionFailed::class, 1);
+    Event::assertDispatched(GraphExecutionFailed::class, fn (GraphExecutionFailed $e) => $e->reason === 'stale_queued' && $e->exception instanceof StaleExecutionException);
+
+    // What a client gets now. SSE: both frames. Broadcast: the live terminal and close, and both in the replay.
     config()->set('agenticgraph.streaming.sse.max_duration_seconds', 0.2);
     $sse = $this->get(streamUrlFor($run['stream_id']))->assertOk()->streamedContent();
-    // Broadcast: no live frame, and the replay it polls with stays empty.
     $replay = $this->getJson(route(StreamDescriptor::REPLAY_ROUTE_NAME, ['streamId' => $run['stream_id'], 'token' => StreamToken::issue($run['stream_id'], null, 3600)]))->assertOk();
 
-    expect($sse)->toContain('event: stream_reconnect')->not->toContain('execution_terminal')->not->toContain('graph_failed')
-        ->and($replay->json())->toBe(['events' => [], 'last_seq' => 0, 'more' => false, 'gone' => false])
-        ->and($live->frames)->toBe([])
+    expect($sse)->toContain('event: graph_failed')->toContain('event: execution_terminal')
+        ->and(array_column($replay->json('events'), 'type'))->toBe(['graph_failed', 'execution_terminal'])
+        ->and(array_column(unpackFrames($live->frames), 0))->toBe($streaming === StreamingMode::BROADCAST ? ['execution_terminal', 'stream_close'] : [])
         ->and($app->frames)->toBe([]);
 })->with(['sse' => [StreamingMode::SSE], 'broadcast' => [StreamingMode::BROADCAST]]);

@@ -11,11 +11,15 @@ namespace Shahzad\AgenticGraph\Events;
  */
 final class RouteFellBack
 {
+    /** The last attempt's error message for routing_failed; null otherwise. Invalid UTF-8 bytes are replaced. */
+    public readonly ?string $error;
+
     public function __construct(
         public readonly string $router,
         public readonly string $route,
         public readonly string $reason,
-        /** The last attempt's error message for routing_failed; null otherwise. */
-        public readonly ?string $error = null,
-    ) {}
+        ?string $error = null,
+    ) {
+        $this->error = $error === null ? null : mb_scrub($error, 'UTF-8');
+    }
 }

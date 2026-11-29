@@ -13,6 +13,7 @@ use Shahzad\AgenticGraph\Exceptions\InterruptExpiredException;
 use Shahzad\AgenticGraph\Execution\ExecutionRepository;
 use Shahzad\AgenticGraph\Execution\ExecutionStore;
 use Shahzad\AgenticGraph\Execution\InterruptRecord;
+use Shahzad\AgenticGraph\Execution\RunEndMarker;
 use Shahzad\AgenticGraph\Execution\StreamingMode;
 use Shahzad\AgenticGraph\Jobs\EndsFailedExecution;
 
@@ -34,6 +35,8 @@ class InterruptExpireCommand extends Command
 
     public function handle(): int
     {
+        app(ExecutionRepository::class)->hasEndMarker(); // checked before any expiry transaction
+
         $due = InterruptRecord::query()
             ->pending()
             ->whereNotNull('expires_at')
@@ -47,6 +50,7 @@ class InterruptExpireCommand extends Command
             try {
                 $announce = DB::transaction(fn (): ?\Closure => $this->expire($interrupt));
             } catch (\Throwable $e) {
+                RunEndMarker::forget((string) $interrupt->executionId()); // the marker was rolled back with the end
                 Log::error('AgenticGraph: interrupt expiry failed, left pending', [
                     'interrupt_id' => $interrupt->interruptId(),
                     'execution_id' => $interrupt->executionId(),
@@ -109,7 +113,16 @@ class InterruptExpireCommand extends Command
         $rootSpanId = $checkpoint?->metadata['trace_context']['root_span_id'] ?? null;
 
         $error = new InterruptExpiredException($interrupt);
-        $changed = $this->failExpiredExecution($error, $executionId, InterruptExpiredException::REASON);
+        $replay = RunEndMarker::replay(
+            is_string($rootSpanId) ? $rootSpanId : null,
+            $error,
+            is_string($streamId) ? $streamId : null,
+            is_string($delivery) ? StreamingMode::tryFrom($delivery)?->value : null,
+            is_int($lastSeq) ? $lastSeq : 0,
+            InterruptExpiredException::REASON,
+            interruptId: $interrupt->interruptId(),
+        );
+        $changed = ExecutionRepository::withEndMarker($executionId, $replay, fn () => $this->failExpiredExecution($error, $executionId, InterruptExpiredException::REASON));
 
         $expiresAt = $interrupt->getAttribute('expires_at');
         $expired = new InterruptExpired(

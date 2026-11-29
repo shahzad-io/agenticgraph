@@ -4,13 +4,15 @@ declare(strict_types=1);
 
 namespace Shahzad\AgenticGraph\Events;
 
+use Shahzad\AgenticGraph\Exceptions\ExceptionSnapshot;
 use Shahzad\AgenticGraph\Tracing\ExecutionClock;
 use Shahzad\AgenticGraph\Tracing\TraceContext;
 use Shahzad\AgenticGraph\Tracing\TraceTime;
 
 /**
  * Dispatched when a model call fails with a provider exception, before it is rethrown. The failed counterpart of
- * TokensUsed: usage and cost are unknown (the provider may still bill the call), so it carries none.
+ * TokensUsed: usage and cost are unknown (the provider may still bill the call), so it carries none. A sync listener
+ * gets the provider exception, a queued listener a snapshot of it (class, originalClass, message, code, file, line).
  */
 final class LlmCallFailed
 {
@@ -32,6 +34,16 @@ final class LlmCallFailed
         public readonly ?array $contextIds = null,
         public readonly ?array $promptFile = null,
     ) {}
+
+    /**
+     * The exception goes into a queue payload as a snapshot: its trace can hold closures.
+     *
+     * @return array<string, mixed>
+     */
+    public function __serialize(): array
+    {
+        return ['exception' => ExceptionSnapshot::of($this->exception)] + get_object_vars($this);
+    }
 
     /**
      * @param  list<string>|null  $contextIds
