@@ -25,7 +25,7 @@ Other skills, use them when installed: `agenticgraph-streaming` for `stream()`, 
 ## Task: install and configure
 
 ```bash
-composer require agenticgraph/agenticgraph:^0.4
+composer require agenticgraph/agenticgraph:^0.5
 php artisan vendor:publish --tag=agenticgraph-config
 php artisan vendor:publish --tag=agenticgraph-migrations
 php artisan migrate
@@ -49,7 +49,7 @@ AGENTICGRAPH_QUEUE_NAME=agenticgraph
 - `AGENTICGRAPH_PRISM_MODEL` has no default. Set it, or `$model` on the node or router, as `provider:model`. A missing model or a model without a provider throws `MissingModelException` on the first Prism call. The provider key (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`) is Prism's env.
   Ollama: the model string is `ollama:<tag>`, `OLLAMA_URL=http://localhost:11434` (the server root, no `/v1`), and run `ollama pull <tag>` first. `reasoning()` maps to Ollama's thinking option. On a thinking model set a high `$maxTokens` or `reasoning('off')`, or thinking can use the whole budget and leave an empty answer.
 - `AGENTICGRAPH_STORAGE`: `database` (default), `redis` or `file`. Same value in every environment, or resume cannot find snapshots.
-- `AGENTICGRAPH_QUEUE_CONNECTION` defaults to `redis`. It matters only for async runs, async fan-out and async resume. Run a worker on the graph queue: `php artisan queue:work --queue=agenticgraph`. Schedule `agenticgraph:executions:expire` every minute (0.2.1), so an async run no worker took ends as `failed` instead of staying `queued`; see the `agenticgraph-streaming` skill.
+- `AGENTICGRAPH_QUEUE_CONNECTION` defaults to `redis`. It matters only for async runs, async fan-out and async resume. Run a worker on the graph queue: `php artisan queue:work --queue=agenticgraph`. Schedule `agenticgraph:executions:expire` every minute (0.2.1), so an async run no worker took ends as `failed` instead of staying `queued`. Since core 0.5.0 it also repairs run ends, so schedule it also for sync-only apps, after the migration; see the `agenticgraph-streaming` skill.
 - `AGENTICGRAPH_MAX_ITERATIONS` (1000) caps a run.
 - Run data is kept until it is pruned. See "Task: keep or delete run data".
 
@@ -295,6 +295,9 @@ AgenticGraph::skipQueuedRunsUsing(function (StateContract $state, string $graphN
 - Null runs the job; a string skips it; any other value throws. All four graph jobs ask it, before they run. Sync runs and `agenticgraph:executions:expire` do not. It runs on the worker with no request or tenant bound. A resume gets the state of the interrupt checkpoint.
 - A skipped run is `failed` with error `Skipped: {reason}`, cannot be reopened by a worker, and fires no `GraphExecutionFailed`. It fires `GraphExecutionSkipped` (`executionId`, `graphName`, `reason`, the string your callback returned) once per run, after the row update: listen to it to react to a skip, for example to close your own record. It is server side only: not broadcast. `isFailed()` and `getStats()` count it as a failure. A streamed run ends with `reason` `skipped`; your reason text is not sent to the browser. A skipped resume resolves the interrupt as skipped without calling the interrupt handler. Since core 0.4.3, a skip whose stream write fails still fires `GraphExecutionSkipped` once, and the job is recorded as failed with that error.
 
+- Since core 0.5.0 a queued job whose run is stored as `completed` or `failed` and that ends with an error is recorded as a failed job, also when it has tries left (`$this->fail()`): a retry would find the run ended and succeed. One exception: a `ContinueExecutionJob` that your app dispatches with a resume payload, whose run failed and was not ended by an expiry or a skip, is retried, and the retry reopens the run. A job whose error leaves the run open is retried as before.
+- Since core 0.5.0 a `GraphExecutionStarted` listener that throws ends the run as `failed` in every mode, `GraphExecutionFailed` fires once, and the caller gets the listener error. A queued job does not run the graph again.
+
 Docs: `/docs/execution`, `/docs/parallel`
 
 ## Task: keep or delete run data
@@ -318,6 +321,14 @@ Docs: `/docs/execution`
 - Same request: `$handle->resume($input)`. Later request: `AgenticGraph::resume($executionId, $input)`, which returns a `ResumeResult` (`->handle`, `->interrupt`). It needs interrupt persistence (on by default) and throws without it.
 - `AgenticGraph::interruptDetails($executionId)` returns the pending interrupt and latest state for your UI.
 - Gate and controller example: [references/interrupts.md](references/interrupts.md).
+
+An interrupt handler (`InterruptHandlerInterface`, `config('agenticgraph.interrupts.handler')`) hears about the end of a resume. Since core 0.5.0 sync and queued resumes call it by the same rule:
+
+- `resolved($interrupt, $resolution)` after a resume that succeeded, once, also when the run pauses again and when a completion listener throws. `$resolution` has the key `input`.
+- `failed($interrupt, $context)` after a resume that failed, with the keys `error_type` and `message`. The interrupt is `resolved` as `failed` when the run ended, and `pending` with `last_error` when the resume failed before the run started. No call for a completed run, an expired interrupt, a skip or `ExecutionEndedException`.
+- **Sync:** it runs in the caller's process, often an HTTP request. `auth()` and `request()` have values, queue middleware did not run, slow work delays the response, and your database transaction can roll its writes back. An error from `resolved()` or `failed()` goes to `report()`: the caller gets the handle, or the run's own error. If your controller also handles the resume error, you can notify twice.
+- **Queued:** an error from `failed()` goes to `report()` and the job keeps the run's error. An error from `resolved()` fails the job when the resume completed the run. When the run paused again, it goes to `report()`.
+- A direct `GraphExecutor::resumeWithInput()` calls no handler and resolves no interrupt. The repair pass does not call `resolved()` either.
 
 Docs: `/docs/interrupts`
 
@@ -372,10 +383,11 @@ Ordinary Laravel events in `Shahzad\AgenticGraph\Events`. Not stream events, not
 - Also: `GraphExecutionSkipped` (`executionId`, `graphName`, `reason`), `GraphExecutionStarted`, `GraphExecutionCompleted`, `NodeExecutionStarted`, `NodeExecutionCompleted`, `NodeExecutionFailed` (each attempt), `NodeInterrupted`, `NodeResumed`, `CheckpointCreated`, `RouteDecided`, `ToolCallCaptured`, `CycleCompleted`.
 - `TokensUsed::$totalTokens` is `promptTokens + completionTokens` and leaves out cached input. Full usage is `inputTokens() + completionTokens` (`inputTokens()` adds `cacheReadTokens` and `cacheWriteTokens` to `promptTokens`). With a repeated long prompt most input is cached, so `totalTokens` can be a small part of it.
 - Listeners run in the process that dispatched the event. To queue one, put `ShouldQueue` on the listener; on the event class it does nothing.
-- A run's end is stored before `GraphExecutionFailed`, `GraphExecutionSkipped`, `GraphExecutionCompleted` or `InterruptExpired` fires, so a listener cannot undo it. The event does not fire again, and Laravel stops at the first listener that throws, so later listeners of that event do not run.
+- A run's end is stored before `GraphExecutionFailed`, `GraphExecutionSkipped`, `GraphExecutionCompleted` or `InterruptExpired` fires, so a listener cannot undo it. Each fires at most once: a listener that throws gets no retry, and Laravel stops at the first listener that throws, so later listeners of that event do not run. Do not use these events as the only way to do work that must not be lost.
+- Since core 0.5.0 (after its migration) `agenticgraph:executions:expire` fires an event that the process that ended the run never fired, for sync runs too. The listener then runs in the scheduler. The state is a plain `State` from the row (for a failure often the initial state), `statistics` is `[]` and `durationMs` is 0.0. A replayed run failure carries `Shahzad\AgenticGraph\Exceptions\RecoveredRunEndException` in place of your exception: `instanceof` your class does not match, so compare `$originalClass` (a string) and read `$originalMessage`. A replayed expiry carries `StaleExecutionException` or `InterruptExpiredException`, with `reason`. If the event claim is lost or its query fails, the live event is delayed or not fired by that process.
 - What a throwing listener does (core 0.4.3). After a completion or a skip, the caller gets the listener error; a job is recorded as failed, also when it has tries left. On a failed run, a coordinator passes the listener error to `report()` and the caller gets the run's own error. In a job's `failed()`, a parallel batch failure and the two expire commands it is passed to `report()` and the work goes on. Up to 0.4.2 a completion listener that threw in a queued job was lost: the job succeeded.
 - Each listener error of these four events is also logged as `AgenticGraph: run-ending event listener failed` (`execution_id`, `graph_name`, `event`, `error_type`, `message`), on the default logger, also with `agenticgraph.logging.enabled` off. Laravel's `report()` skips some exceptions, such as `ModelNotFoundException`, so this line can be the only record.
-- On a resume, the interrupt is resolved before these listeners run: with the input when the run completed (synchronous and queued resume), as `failed` when the resumed run failed (synchronous and queued resume). Only a queued resume calls the interrupt handler. A queued resume of a run that has ended never goes back to `pending`.
+- On a resume, the interrupt is resolved before these listeners run: with the input when the run completed, as `failed` when the resumed run failed. Sync and queued resumes both call the interrupt handler (core 0.5.0; see "Task: pause for a human"). A queued resume of a run that has ended never goes back to `pending`.
 - Write a listener that is safe on a worker or in the scheduler: find your record by `executionId`, expect no request, user or tenant to be bound, and return, do not throw, when the record is missing.
 - `InterruptPending` needs interrupt persistence. `AGENTICGRAPH_INTERRUPT_BROADCAST` only toggles whether it is dispatched. It is not Echo.
 - Do not add `broadcastOn()` to package events. Broadcast from your listener.
@@ -390,7 +402,7 @@ Docs: `/docs/guide-events`
 | `agenticgraph:execute {name} --state='{...}'` | Sync. Prints the final state as JSON. Uses `get`, so a never-built config graph is "not found". Bad JSON becomes `[]`. |
 | `agenticgraph:visualize {name} --output=` | Mermaid only. `--format` is ignored. |
 | `agenticgraph:executions --graph= --status= --limit=` | Recent runs |
-| `agenticgraph:executions:expire --limit=` | Fails async runs no worker is running. Schedule every minute. |
+| `agenticgraph:executions:expire --limit=` | Fails async runs no worker is running, then repairs run ends (0.5.0; its own `--limit`). Schedule every minute. |
 | `agenticgraph:executions:prune --days= --limit=` | Deletes old completed and failed runs with all their data. Off until retention is set. |
 | `agenticgraph:checkpoint:list`, `:delete {id}`, `:cleanup --days=30` | Snapshots |
 | `agenticgraph:checkpoint:resume {id}` | Replays from a snapshot. Not human-in-the-loop resume. |
@@ -418,6 +430,8 @@ Docs: `/docs/guide-testing`
 | Run stops with `Max iterations reached` | A loop has no reachable exit or no cap |
 | One parallel branch's output missing | Same key written by two branches |
 | Async run never finishes | No worker on the graph queue and connection |
+| `executions:expire` warns that run ends are not repaired | The 0.5.0 migration is not run, or the scheduler was not restarted after it |
+| A run end listener ran later, from the scheduler | The repair pass: the process that ended the run stopped before it fired the event |
 | Hand-built graph job does nothing | No run row. Call `ExecutionRepository`'s `queued()` first |
 | `the required key [...] is missing` | The reply or the `Llm::fake()` reply lacks a key the schema requires |
 | Resume finds nothing after deploy | Different `AGENTICGRAPH_STORAGE`, or persistence off |

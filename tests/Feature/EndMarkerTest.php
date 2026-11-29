@@ -3,6 +3,7 @@
 use Illuminate\Bus\Batch;
 use Illuminate\Database\DatabaseManager;
 use Illuminate\Database\Events\QueryExecuted;
+use Illuminate\Log\Events\MessageLogged;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\Bus;
@@ -16,6 +17,7 @@ use Shahzad\AgenticGraph\Events\GraphExecutionSkipped;
 use Shahzad\AgenticGraph\Events\InterruptExpired;
 use Shahzad\AgenticGraph\Exceptions\InterruptExpiredException;
 use Shahzad\AgenticGraph\Exceptions\QueuedRunSkippedException;
+use Shahzad\AgenticGraph\Exceptions\RecoveredRunEndException;
 use Shahzad\AgenticGraph\Exceptions\StaleExecutionException;
 use Shahzad\AgenticGraph\Execution\ExecutionContext;
 use Shahzad\AgenticGraph\Execution\ExecutionMode;
@@ -39,6 +41,10 @@ use Shahzad\AgenticGraph\Streaming\Contracts\StreamStoreInterface;
 use Shahzad\AgenticGraph\Streaming\Events\StreamEventImpl;
 use Shahzad\AgenticGraph\Streaming\StreamEventEnvelope;
 use Shahzad\AgenticGraph\Streaming\StreamOptions;
+use Shahzad\AgenticGraph\Tracing\Contracts\TracerExporter;
+use Shahzad\AgenticGraph\Tracing\PulseExporter;
+use Shahzad\AgenticGraph\Tracing\TraceTime;
+use Symfony\Component\Console\Output\BufferedOutput;
 
 /*
  * Core 0.5.0: the end marker. Every end of a run is stored with a marker in the same UPDATE, and the live paths claim
@@ -1162,4 +1168,718 @@ it('guard: writes the frames in failed() as before for an ended run with no mark
 
     expect(emTypes($run['stream_id']))->toBe(['graph_failed', 'execution_terminal'])
         ->and(emMarker($run['id']))->toBe([null, null, null]);
+});
+
+// The repair pass of agenticgraph:executions:expire.
+
+/**
+ * Runs $end as a process that stops right after the commit of the end: no frame is written, no event fires, and the
+ * marker stays. Another owner takes the lease just after the ending UPDATE; then this test is another process, later.
+ */
+function emCrash(Closure $end): mixed
+{
+    $armed = true;
+    DB::listen(function (QueryExecuted $q) use (&$armed): void {
+        if ($armed && array_filter($q->bindings, fn (mixed $b): bool => is_string($b) && str_contains($b, '"outcome":')) !== []) {
+            $armed = false;
+            Carbon::setTestNow(now()->addSeconds(31)); // past half the lease, so the next write renews it, and cannot
+            DB::table('agenticgraph_executions')->whereNotNull('end_claim')->update(['end_claim' => str_repeat('z', 32)]);
+        }
+    });
+    $result = $end();
+    expect($armed)->toBeFalse();
+    emLater();
+
+    return $result;
+}
+
+/** This is another process, after every lease has expired. */
+function emLater(int $seconds = 61): void
+{
+    RunEndMarker::reset();
+    Carbon::setTestNow(now()->addSeconds($seconds));
+}
+
+/** One pass of agenticgraph:executions:expire, with its output. @param  array<string, mixed>  $options */
+function emPass(array $options = []): string
+{
+    $output = new BufferedOutput; // Artisan::output() would give a nested pass's
+    Artisan::call('agenticgraph:executions:expire', $options, $output);
+
+    return trim($output->fetch());
+}
+
+/** @return ArrayObject<int, object> every run-ending event object */
+function emEventObjects(): ArrayObject
+{
+    $seen = new ArrayObject;
+    foreach ([GraphExecutionCompleted::class, GraphExecutionFailed::class, GraphExecutionSkipped::class, InterruptExpired::class] as $event) {
+        Event::listen($event, fn (object $e) => $seen[] = $e);
+    }
+
+    return $seen;
+}
+
+/** @return list<StreamEvent> */
+function emStored(string $id): array
+{
+    return iterator_to_array(app(StreamStoreInterface::class)->readFrom((string) emRow($id)->stream_id, 1, 200), false);
+}
+
+/** @return ArrayObject<int, array{0: string, 1: string}> every log line from now on, as [level, message] */
+function emLogs(): ArrayObject
+{
+    $lines = new ArrayObject;
+    Event::listen(MessageLogged::class, fn (MessageLogged $e) => $lines[] = [$e->level, $e->message]);
+
+    return $lines;
+}
+
+/** @return list<string> */
+function emRepairLogs(ArrayObject $lines, string $needle): array
+{
+    return array_values(array_column(array_filter($lines->getArrayCopy(), fn (array $l): bool => str_contains($l[1], $needle)), 1));
+}
+
+/** A run that completed and whose process stopped right after the commit. */
+function emCrashedCompletion(StreamingMode $streaming = StreamingMode::SSE, array $state = []): string
+{
+    emGraph();
+    emCrash(fn () => AgenticGraph::execute('em', new State($state), emOptions($streaming)));
+
+    return emLastId();
+}
+
+/** Ends one run on $path with its process stopped after the commit, and returns the run id. */
+function emCrashedPath(string $path, StreamingMode $streaming): string
+{
+    if ($path === 'completion') {
+        return emCrashedCompletion($streaming);
+    }
+    if ($path === 'run failure') {
+        emGraph();
+        emCrash(fn () => rescue(fn () => AgenticGraph::execute('em', new State(['boom' => true]), emOptions($streaming)), report: false));
+
+        return emLastId();
+    }
+    if ($path === 'interrupt expiry') {
+        $id = emExpiredInterrupt($streaming);
+        emCrash(fn () => Artisan::call('agenticgraph:interrupt:expire'));
+
+        return $id;
+    }
+    $run = emQueued($streaming);
+    if ($path === 'job failed()') {
+        emCrash(fn () => $run['job']->failed(new RuntimeException('worker gave up')));
+    }
+    if ($path === 'skip') {
+        AgenticGraph::skipQueuedRunsUsing(fn () => 'secret app reason');
+        emCrash(fn () => app()->call([$run['job'], 'handle']));
+        AgenticGraph::skipQueuedRunsUsing(null);
+        // markEndedBySkip() is a second write: this process stopped before it too.
+        $options = json_decode((string) emRow($run['id'])->execution_options, true);
+        unset($options['ended_by'], $options['ended_reason']);
+        DB::table('agenticgraph_executions')->where('id', $run['id'])->update(['execution_options' => json_encode($options)]);
+    }
+    if ($path === 'batch failure') {
+        $batch = Mockery::mock(Batch::class);
+        $batch->id = 'batch-1';
+        emCrash(fn () => app(ParallelExecutionCoordinator::class)->handleBatchFailure($batch, $run['id'], new RuntimeException('branch broke'), 'em', 'span-1'));
+    }
+
+    return $run['id'];
+}
+
+it('repairs an end whose process stopped after the commit: frames, then the event, once', function (string $path, StreamingMode $streaming) {
+    Carbon::setTestNow(now()->startOfSecond());
+    $events = emEvents();
+    $id = emCrashedPath($path, $streaming);
+    $hasFrames = $streaming !== StreamingMode::NONE && $path !== 'batch failure';
+    $graphFrames = fn () => array_values(array_intersect(emTypes((string) emRow($id)->stream_id), ['graph_complete', 'graph_failed']));
+    expect($events->getArrayCopy())->toBe([])
+        ->and($graphFrames())->toBe([])
+        ->and(emMarker($id)[2])->toMatchArray(['event' => true]);
+
+    $first = emPass();
+    $second = emPass();
+
+    $event = match ($path) {
+        'completion' => 'GraphExecutionCompleted',
+        'skip' => 'GraphExecutionSkipped',
+        default => 'GraphExecutionFailed',
+    };
+    expect($first)->toBe("Expired 0 execution(s).\nRepaired 1 run end(s).")
+        ->and($second)->toBe('Expired 0 execution(s).')
+        ->and($events->getArrayCopy())->toBe($path === 'interrupt expiry' ? [[$event, $id], ['InterruptExpired', $id]] : [[$event, $id]])
+        ->and(emMarker($id))->toBe([null, null, null]);
+    if ($hasFrames) {
+        expect(array_slice(emTypes((string) emRow($id)->stream_id), -2))
+            ->toBe([$path === 'completion' ? 'graph_complete' : 'graph_failed', 'execution_terminal'])
+            ->and($graphFrames())->toHaveCount(1);
+    }
+    if ($path === 'skip') {
+        expect(app(ExecutionRepository::class)->endedBySkip($id))->toBeTrue();
+    }
+})->with(['completion', 'run failure', 'job failed()', 'skip', 'batch failure', 'interrupt expiry'])
+    ->with(['non-streaming' => StreamingMode::NONE, 'sse' => StreamingMode::SSE]);
+
+it('writes the frames as the live path would, with the client error and never the skip reason', function (string $path, bool $expose) {
+    Carbon::setTestNow(now()->startOfSecond());
+    config()->set('agenticgraph.streaming.expose_error_details', $expose);
+    config()->set('agenticgraph.streaming.final_state.expose', true);
+    $id = emCrashedPath($path, StreamingMode::SSE);
+
+    emPass();
+
+    [$graph, $terminal] = array_slice(emStored($id), -2);
+    expect($terminal->seq())->toBe($graph->seq() + 1);
+    if ($path === 'completion') {
+        $duration = (float) emRow($id)->duration;
+        expect($graph->payload())->toEqualWithDelta(['duration_ms' => $duration * 1000], 0.5)
+            ->and($terminal->payload()['status'])->toBe('completed')
+            ->and($terminal->payload()['final_state'])->toMatchArray(['done' => true])
+            ->and($terminal->payload())->not->toHaveKey('meta');
+
+        return;
+    }
+    $client = match (true) {
+        $path === 'skip' => emClientError(new QueuedRunSkippedException($id)),
+        $expose => ['error_type' => RuntimeException::class, 'message' => 'node broke'],
+        default => ['error_type' => 'ExecutionFailed', 'message' => 'Execution failed'],
+    };
+    $reason = $path === 'skip' ? ['reason' => 'skipped'] : [];
+    // toEqual: MySQL's json type does not keep the key order of the marker's client error.
+    expect($graph->payload())->toEqual($client + $reason)
+        ->and($terminal->payload()['status'])->toBe('failed')
+        ->and($terminal->payload()['meta'])->toEqual($client + $reason)
+        ->and(json_encode([$graph->payload(), $terminal->payload()]))->not->toContain('secret app reason');
+})->with(['completion', 'run failure', 'skip'])->with(['generic errors' => false, 'exposed errors' => true]);
+
+it('fires the event once during a store outage, and writes the frames later with no second event', function () {
+    Carbon::setTestNow(now()->startOfSecond());
+    Exceptions::fake();
+    emGraph();
+    $events = emEvents();
+    $store = emStoreDownAt('graph_complete', 'execution_terminal');
+    $id = AgenticGraph::execute('em', new State, emOptions(StreamingMode::SSE))->id();
+    expect($events->getArrayCopy())->toBe([['GraphExecutionCompleted', $id]])
+        ->and(emMarker($id)[2])->toMatchArray(['frames' => true, 'event' => false]);
+
+    emLater();
+    $stillDown = emPass(); // the store is still down: the frames stay pending
+    expect($stillDown)->toBe('Expired 0 execution(s).')->and(emMarker($id)[2])->toMatchArray(['frames' => true, 'event' => false]);
+
+    $store->before = null;
+    emLater();
+
+    expect(emPass())->toBe("Expired 0 execution(s).\nRepaired 1 run end(s).")
+        ->and(array_slice(emTypes((string) emRow($id)->stream_id), -2))->toBe(['graph_complete', 'execution_terminal'])
+        ->and(emMarker($id))->toBe([null, null, null])
+        ->and($events)->toHaveCount(1);
+    Exceptions::assertReported(fn (RuntimeException $e) => str_contains($e->getMessage(), 'store down'));
+});
+
+it('still fires the event in the pass whose frames fail', function () {
+    Carbon::setTestNow(now()->startOfSecond());
+    Exceptions::fake();
+    $events = emEvents();
+    $id = emCrashedCompletion();
+    $store = emStoreDownAt('graph_complete');
+
+    expect(emPass())->toBe("Expired 0 execution(s).\nRepaired 1 run end(s).")
+        ->and($events->getArrayCopy())->toBe([['GraphExecutionCompleted', $id]])
+        ->and(emMarker($id)[2])->toMatchArray(['frames' => true, 'event' => false]);
+
+    $store->before = null;
+    emLater();
+    emPass();
+
+    expect(array_slice(emTypes((string) emRow($id)->stream_id), -2))->toBe(['graph_complete', 'execution_terminal'])
+        ->and(emMarker($id))->toBe([null, null, null])
+        ->and($events)->toHaveCount(1);
+});
+
+it('adds only what the stored stream is missing', function (string $path, string $last, array $expected) {
+    Carbon::setTestNow(now()->startOfSecond());
+    $id = emCrashedPath($path, StreamingMode::SSE);
+    $streamId = (string) emRow($id)->stream_id;
+    $before = emTypes($streamId);
+    $seq = (int) app(StreamStoreInterface::class)->lastSeq($streamId);
+    $payload = $last === 'interrupted terminal' ? ['status' => 'interrupted'] : ['status' => 'completed'];
+    $type = str_contains($last, 'terminal') ? 'execution_terminal' : $last;
+    app(StreamStoreInterface::class)->append(new StreamEventImpl($streamId, $id, null, null, null, $type, $payload, $seq + 1, null, new DateTimeImmutable));
+
+    emPass();
+
+    expect(array_slice(emTypes($streamId), count($before) + 1))->toBe($expected)
+        ->and(emMarker($id))->toBe([null, null, null]);
+})->with([
+    'graph_complete' => ['completion', 'graph_complete', ['execution_terminal']],
+    'graph_failed' => ['run failure', 'graph_failed', ['execution_terminal']],
+    'an interrupted terminal' => ['run failure', 'interrupted terminal', ['graph_failed', 'execution_terminal']],
+    'a completed terminal' => ['completion', 'completed terminal', []],
+]);
+
+it('writes above the sequence floor when the store is empty', function () {
+    Carbon::setTestNow(now()->startOfSecond());
+    $id = emCrashedCompletion();
+    $floor = (int) emMarker($id)[2]['seq'];
+    DB::table('stream_events')->delete();
+
+    emPass();
+
+    expect($floor)->toBeGreaterThan(0)
+        ->and(app(StreamStoreInterface::class)->firstSeq((string) emRow($id)->stream_id))->toBe($floor + 1)
+        ->and(app(StreamStoreInterface::class)->lastSeq((string) emRow($id)->stream_id))->toBe($floor + 2);
+});
+
+it('applies the run\'s event type filter to a repaired graph frame, and always writes the terminal', function () {
+    Carbon::setTestNow(now()->startOfSecond());
+    emGraph();
+    emCrash(fn () => AgenticGraph::execute('em', new State, new ExecutionOptions(mode: ExecutionMode::SYNC, streaming: StreamingMode::SSE, eventTypeFilter: ['node_complete'])));
+
+    emPass();
+
+    expect(emTypes((string) emRow(emLastId())->stream_id))->toBe(['node_complete', 'execution_terminal']);
+});
+
+it('counts a rejected repair write as done when the end is stored after all', function () {
+    Carbon::setTestNow(now()->startOfSecond());
+    Exceptions::fake();
+    $id = emCrashedCompletion();
+    $inner = app(StreamStoreInterface::class);
+    emHookStore(function (StreamEvent $e) use ($inner): void {
+        if ($e->type() === 'execution_terminal') {
+            $inner->append($e); // another writer got there, and this append is rejected
+            throw new RuntimeException('duplicate id');
+        }
+    });
+
+    emPass();
+
+    expect(emMarker($id))->toBe([null, null, null]);
+    Exceptions::assertNothingReported();
+});
+
+it('writes no more frames and fires nothing when the pass loses its lease', function () {
+    Carbon::setTestNow(now()->startOfSecond());
+    $events = emEvents();
+    $id = emCrashedCompletion();
+    $before = emTypes((string) emRow($id)->stream_id);
+    emHookStore(function (StreamEvent $e): void {
+        if ($e->type() === 'graph_complete') {
+            Carbon::setTestNow(now()->addSeconds(31));
+            emStealLease($e->executionId());
+        }
+    });
+
+    expect(emPass())->toBe('Expired 0 execution(s).')
+        ->and(emTypes((string) emRow($id)->stream_id))->toBe([...$before, 'graph_complete'])
+        ->and($events->getArrayCopy())->toBe([])
+        ->and(emRow($id)->end_claim)->toBe(str_repeat('z', 32))
+        ->and(emMarker($id)[2])->toMatchArray(['frames' => true, 'event' => true]);
+});
+
+it('leaves an end whose lease is active', function () {
+    Carbon::setTestNow(now()->startOfSecond());
+    $events = emEvents();
+    $run = emEndedNoFrames();
+    RunEndMarker::reset();
+    $before = emMarker($run['id']);
+
+    expect(emPass())->toBe('Expired 0 execution(s).')
+        ->and(emMarker($run['id']))->toBe($before)
+        ->and(emTypes($run['stream_id']))->toBe([])
+        ->and($events->getArrayCopy())->toBe([]);
+});
+
+it('gives one write and one event when two passes overlap', function () {
+    Carbon::setTestNow(now()->startOfSecond());
+    $events = emEvents();
+    $id = emCrashedCompletion();
+    $second = null;
+    DB::listen(function (QueryExecuted $q) use (&$second): void {
+        // The whole second pass runs after the first one read its candidates.
+        if ($second === null && str_starts_with($q->sql, 'select') && str_contains($q->sql, 'end_pending_at')) {
+            $second = false;
+            $second = emPass();
+        }
+    });
+
+    $first = emPass();
+
+    expect($first)->toBe('Expired 0 execution(s).')
+        ->and($second)->toBe("Expired 0 execution(s).\nRepaired 1 run end(s).")
+        ->and(array_slice(emTypes((string) emRow($id)->stream_id), -2))->toBe(['graph_complete', 'execution_terminal'])
+        ->and(array_count_values(emTypes((string) emRow($id)->stream_id))['graph_complete'])->toBe(1)
+        ->and($events)->toHaveCount(1);
+});
+
+it('fires on a later pass an event whose claim query failed', function () {
+    Carbon::setTestNow(now()->startOfSecond());
+    Exceptions::fake();
+    $events = emEvents();
+    $broken = true;
+    DB::connection()->beforeExecuting(function (string $sql) use (&$broken): void {
+        $set = str_starts_with($sql, 'update') ? (string) strstr($sql, ' where ', true) : '';
+        if ($broken && str_contains($set, 'end_claim') && ! str_contains($set, 'status')) {
+            throw new RuntimeException('database gone');
+        }
+    });
+    emGraph();
+    $id = AgenticGraph::execute('em', new State, emOptions(StreamingMode::SSE))->id();
+    expect(emRow($id)->status)->toBe('completed')->and($events->getArrayCopy())->toBe([]);
+
+    $broken = false;
+    emLater();
+    emPass();
+
+    expect($events->getArrayCopy())->toBe([['GraphExecutionCompleted', $id]])
+        ->and(emMarker($id))->toBe([null, null, null])
+        ->and(array_count_values(emTypes((string) emRow($id)->stream_id))['execution_terminal'])->toBe(1);
+});
+
+it('gives a listener that throws on a replay no second call, and goes on to the next run', function () {
+    Carbon::setTestNow(now()->startOfSecond());
+    Exceptions::fake();
+    $first = emCrashedCompletion();
+    $second = emCrashedCompletion();
+    $calls = new ArrayObject;
+    Event::listen(GraphExecutionCompleted::class, function (GraphExecutionCompleted $e) use ($calls, $first): void {
+        $calls[] = $e->executionId;
+        if ($e->executionId === $first) {
+            throw new RuntimeException('listener broke');
+        }
+    });
+
+    $passes = [emPass()];
+    emLater();
+    $passes[] = emPass();
+
+    expect($passes)->toBe(["Expired 0 execution(s).\nRepaired 2 run end(s).", 'Expired 0 execution(s).'])
+        ->and($calls->getArrayCopy())->toEqualCanonicalizing([$first, $second])
+        ->and(emMarker($first))->toBe([null, null, null]);
+    Exceptions::assertReportedCount(1);
+});
+
+it('gives repairs their own --limit budget, and moves a failing end to the back', function () {
+    Carbon::setTestNow(now()->startOfSecond());
+    Exceptions::fake();
+    $events = emEvents();
+    $broken = emCrashedCompletion(StreamingMode::NONE);
+    $healthy = emCrashedCompletion(StreamingMode::NONE);
+    DB::table('agenticgraph_executions')->where('id', $broken)->update(['final_state' => '"not a state"']); // no event can be built
+    $stale = emQueued(StreamingMode::NONE);
+    emAge($stale['id']);
+
+    $first = emPass(['--limit' => 1]); // the older end is the broken one
+    expect($first)->toBe('Expired 1 execution(s).')
+        ->and($events->getArrayCopy())->toBe([['GraphExecutionFailed', $stale['id']]]);
+
+    emLater();
+
+    expect(emPass(['--limit' => 1]))->toBe("Expired 0 execution(s).\nRepaired 1 run end(s).")
+        ->and(emMarker($healthy))->toBe([null, null, null])
+        ->and(emMarker($broken)[2])->toMatchArray(['event' => true]);
+    Exceptions::assertReported(fn (TypeError $e) => true);
+});
+
+it('reports the error of one end and repairs the others in the same pass', function () {
+    Carbon::setTestNow(now()->startOfSecond());
+    Exceptions::fake();
+    $broken = emCrashedCompletion(StreamingMode::NONE);
+    $healthy = emCrashedCompletion(StreamingMode::NONE);
+    DB::table('agenticgraph_executions')->where('id', $broken)->update(['final_state' => '"not a state"']);
+
+    expect(emPass())->toBe("Expired 0 execution(s).\nRepaired 1 run end(s).")
+        ->and(emMarker($healthy))->toBe([null, null, null]);
+    Exceptions::assertReportedCount(1);
+});
+
+it('costs one query when there is nothing to repair', function () {
+    app(ExecutionRepository::class)->hasEndMarker();
+    $queries = emQueries();
+
+    expect(emPass())->toBe('Expired 0 execution(s).')
+        ->and(array_filter($queries->getArrayCopy(), fn (array $q): bool => str_contains($q['sql'], 'end_pending_at')))->toHaveCount(1);
+});
+
+// Age limits.
+
+it('drops pending frames past the frames limit, and still replays the event', function (array $config, int $age, bool $frames) {
+    Carbon::setTestNow(now()->startOfSecond());
+    $events = emEvents();
+    $id = emCrashedCompletion();
+    foreach ($config as $key => $value) {
+        config()->set($key, $value);
+    }
+    $before = emTypes((string) emRow($id)->stream_id);
+    $data = emMarker($id)[2];
+    DB::table('agenticgraph_executions')->where('id', $id)->update(['end_pending' => json_encode(['ended_at' => now()->getTimestamp() - $age] + $data)]);
+    $logs = emLogs();
+
+    emPass();
+
+    expect(array_slice(emTypes((string) emRow($id)->stream_id), count($before)))->toBe($frames ? ['graph_complete', 'execution_terminal'] : [])
+        ->and($events->getArrayCopy())->toBe([['GraphExecutionCompleted', $id]])
+        ->and(emMarker($id))->toBe([null, null, null])
+        ->and(emRepairLogs($logs, 'too old for its stream frames'))->toHaveCount($frames ? 0 : 1);
+})->with([
+    'database lifetime passed' => [['agenticgraph.streaming.retention.max_age_hours' => 1], 3601, false],
+    'inside the database lifetime' => [['agenticgraph.streaming.retention.max_age_hours' => 1], 3599, true],
+    'a database lifetime of 0 adds no limit' => [['agenticgraph.streaming.retention.max_age_hours' => 0], 7200, true],
+    'the maximum age is the smaller limit' => [['agenticgraph.execution.end_repair_max_age' => 600, 'agenticgraph.streaming.retention.max_age_hours' => 1], 600, true],
+]);
+
+it('takes the frames limit from the Redis ttl', function () {
+    Carbon::setTestNow(now()->startOfSecond());
+    $events = emEvents();
+    $id = emCrashedCompletion();
+    config()->set('agenticgraph.streaming.store.driver', 'redis');
+    config()->set('agenticgraph.streaming.store.redis.ttl', 600);
+    app()->instance(StreamStoreInterface::class, Mockery::mock(StreamStoreInterface::class)); // any call fails the test
+    emLater(600);
+
+    emPass();
+
+    expect($events->getArrayCopy())->toBe([['GraphExecutionCompleted', $id]])->and(emMarker($id))->toBe([null, null, null]);
+});
+
+it('drops an end past the maximum age: nothing is written or fired, and one warning', function (?int $configured, int $age) {
+    Carbon::setTestNow(now()->startOfSecond());
+    $events = emEvents();
+    $id = emCrashedCompletion();
+    config()->set('agenticgraph.streaming.retention.max_age_hours', 0);
+    if ($configured !== null) {
+        config()->set('agenticgraph.execution.end_repair_max_age', $configured);
+    } else {
+        $execution = config('agenticgraph.execution'); // a published config file without the new key
+        unset($execution['end_repair_max_age']);
+        config()->set('agenticgraph.execution', $execution);
+    }
+    $before = emTypes((string) emRow($id)->stream_id);
+    $data = emMarker($id)[2];
+    DB::table('agenticgraph_executions')->where('id', $id)->update(['end_pending' => json_encode(['ended_at' => now()->getTimestamp() - $age] + $data)]);
+    $logs = emLogs();
+
+    $passes = [emPass()];
+    emLater();
+    $passes[] = emPass();
+
+    expect($passes)->toBe(['Expired 0 execution(s).', 'Expired 0 execution(s).'])
+        ->and(emTypes((string) emRow($id)->stream_id))->toBe($before)
+        ->and($events->getArrayCopy())->toBe([])
+        ->and(emMarker($id))->toBe([null, null, null])
+        ->and(emRepairLogs($logs, 'too old to repair'))->toHaveCount(1);
+})->with(['the default of one day' => [null, 86401], 'configured' => [3600, 3601], 'a minimum of 1 second' => [0, 2]]);
+
+it('has the repair maximum age in the config file, next to the grace period, with a default of 86400', function () {
+    $config = require __DIR__.'/../../config/agenticgraph.php';
+    $keys = array_keys($config['execution']);
+
+    expect($config['execution']['end_repair_max_age'] ?? null)->toBe(86400)
+        ->and(array_search('end_repair_max_age', $keys, true))->toBe(array_search('end_repair_grace', $keys, true) + 1);
+});
+
+// What a listener sees on a replay.
+
+it('replays a run failure with RecoveredRunEndException', function () {
+    Carbon::setTestNow(now()->startOfSecond());
+    $events = emEventObjects();
+    $id = emCrashedPath('run failure', StreamingMode::NONE);
+    $span = emMarker($id)[2]['span'];
+
+    emPass();
+
+    $event = $events[0];
+    $e = $event->exception;
+    expect($e)->toBeInstanceOf(RecoveredRunEndException::class)
+        ->and((new ReflectionClass($e))->isFinal())->toBeTrue()
+        ->and($e)->toBeInstanceOf(RuntimeException::class)
+        ->and([$e->executionId, $e->originalClass, $e->originalMessage])->toBe([$id, RuntimeException::class, 'node broke'])
+        ->and([$e->getMessage(), $e->getCode(), $e->getPrevious()])->toBe(['node broke', 0, null])
+        ->and([$event->graphName, $event->durationMs, $event->spanId, $event->reason])->toBe(['em', 0.0, $span, null])
+        ->and($span)->toBeString()
+        ->and($event->state::class)->toBe(State::class)
+        ->and($event->state->toArray())->toBe(['boom' => true]); // the row has no state at the failure: the initial one
+});
+
+it('replays a completion with the row\'s state, duration and completion time', function () {
+    Carbon::setTestNow(now()->startOfSecond());
+    $events = emEventObjects();
+    $id = emCrashedCompletion(StreamingMode::NONE, ['in' => 1]);
+    $span = emMarker($id)[2]['span'];
+    $row = emRow($id);
+
+    emPass();
+
+    $event = $events[0];
+    expect($event)->toBeInstanceOf(GraphExecutionCompleted::class)
+        ->and($event->finalState::class)->toBe(State::class)
+        ->and($event->finalState->toArray())->toBe(['in' => 1, 'done' => true])
+        ->and($event->duration)->toBe((float) $row->duration)
+        ->and($event->completedAt->format('Y-m-d H:i:s.u'))->toBe(substr((string) $row->completed_at, 0, 19).'.000000')
+        ->and($event->statistics)->toBe([])
+        ->and([$event->executionId, $event->graphName, $event->spanId])->toBe([$id, 'em', $span]);
+});
+
+it('replays a skip with the stored reason, after the run is marked as skipped', function () {
+    Carbon::setTestNow(now()->startOfSecond());
+    $id = emCrashedPath('skip', StreamingMode::SSE);
+    expect(app(ExecutionRepository::class)->endedBySkip($id))->toBeFalse();
+    $seen = new ArrayObject;
+    Event::listen(GraphExecutionSkipped::class, fn (GraphExecutionSkipped $e) => $seen[] = [$e->executionId, $e->graphName, $e->reason, app(ExecutionRepository::class)->endedForGood($e->executionId)]);
+
+    emPass();
+
+    expect($seen->getArrayCopy())->toBe([[$id, 'em', 'secret app reason', true]]);
+});
+
+it('replays an expiry with a rebuilt StaleExecutionException and its reason', function () {
+    Carbon::setTestNow(now()->startOfSecond());
+    $run = emQueued();
+    emAge($run['id']);
+    emCrash(fn () => Artisan::call('agenticgraph:executions:expire'));
+    $events = emEventObjects();
+
+    emPass();
+
+    $event = $events[0];
+    expect($event->exception)->toBeInstanceOf(StaleExecutionException::class)
+        ->and($event->exception->getMessage())->toBe((new StaleExecutionException($run['id'], 'stale_queued', 300))->getMessage())
+        ->and([$event->exception->executionId, $event->exception->reason, $event->reason])->toBe([$run['id'], 'stale_queued', 'stale_queued'])
+        ->and($event->spanId)->toBe($run['job']->rootSpanId);
+});
+
+it('replays an interrupt expiry: the failure, then InterruptExpired with the replay time', function (bool $listenerThrows) {
+    Carbon::setTestNow(now()->startOfSecond());
+    Exceptions::fake();
+    $id = emCrashedPath('interrupt expiry', StreamingMode::NONE);
+    $interrupt = InterruptRecord::query()->forExecution($id)->firstOrFail();
+    $events = emEventObjects();
+    if ($listenerThrows) {
+        Event::listen(GraphExecutionFailed::class, fn () => throw new RuntimeException('listener broke'));
+    }
+
+    $started = new DateTimeImmutable;
+    emPass();
+
+    [$failed, $expired] = $events->getArrayCopy();
+    expect($failed->exception)->toBeInstanceOf(InterruptExpiredException::class)
+        ->and($failed->exception->interrupt->interruptId())->toBe($interrupt->interruptId())
+        ->and($failed->reason)->toBe('interrupt_expired')
+        ->and($expired)->toBeInstanceOf(InterruptExpired::class)
+        ->and([$expired->interruptId, $expired->executionId, $expired->graphName, $expired->nodeName, $expired->checkpointId])
+        ->toBe([$interrupt->interruptId(), $id, 'em-approval', 'step', $interrupt->checkpointId()])
+        ->and($expired->expiresAt?->getTimestamp())->toBe($interrupt->expires_at->getTimestamp())
+        ->and($expired->occurredAt)->toBeGreaterThanOrEqual($started)
+        ->and($events)->toHaveCount(2)
+        ->and(emMarker($id))->toBe([null, null, null]);
+})->with(['listeners work' => false, 'the failure listener throws' => true]);
+
+it('replays an interrupt expiry whose record is gone with RecoveredRunEndException, and no InterruptExpired', function () {
+    Carbon::setTestNow(now()->startOfSecond());
+    $id = emCrashedPath('interrupt expiry', StreamingMode::NONE);
+    InterruptRecord::query()->forExecution($id)->delete();
+    $events = emEventObjects();
+
+    emPass();
+
+    expect($events)->toHaveCount(1)
+        ->and($events[0]->exception)->toBeInstanceOf(RecoveredRunEndException::class)
+        ->and($events[0]->exception->originalClass)->toBe(InterruptExpiredException::class)
+        ->and($events[0]->reason)->toBe('interrupt_expired');
+});
+
+// The replay's trace segment.
+
+/** Tracing on, with an exporter that keeps what it would send. */
+function emTracing(): object
+{
+    config(['agenticgraph.tracing.enabled' => true, 'agenticgraph.tracing.endpoint' => 'https://api.example.com', 'agenticgraph.tracing.api_key' => 'test-key']);
+    app()->forgetInstance('request');
+    $exporter = new class extends PulseExporter
+    {
+        /** @var list<array<string, mixed>> */
+        public array $sent = [];
+
+        protected function send(array $payload): void
+        {
+            $this->sent[] = $payload;
+        }
+    };
+    app()->instance(TracerExporter::class, $exporter);
+    app()->instance(PulseExporter::class, $exporter);
+
+    return $exporter;
+}
+
+it('replays a completion in a continued trace segment that ends when the run completed', function () {
+    Carbon::setTestNow(now()->startOfSecond());
+    $id = emCrashedCompletion(StreamingMode::NONE);
+    $span = emMarker($id)[2]['span'];
+    DB::table('agenticgraph_executions')->where('id', $id)->update(['duration' => 2.5]);
+    $completedAt = new DateTimeImmutable((string) emRow($id)->completed_at);
+    $exporter = emTracing();
+    emLater(600);
+
+    emPass();
+
+    expect($exporter->sent)->toHaveCount(1);
+    $payload = $exporter->sent[0];
+    $root = collect($payload['spans'])->firstWhere('id', $span);
+    expect($payload['segment']['kind'])->toBe('continued')
+        ->and($payload['segment']['started_at'])->toBe(TraceTime::format(TraceTime::addMs($completedAt, -2500)))
+        ->and($payload['segment']['ended_at'])->toBe(TraceTime::format($completedAt))
+        ->and([$root['started_at'], $root['ended_at'], $root['duration_ms']])
+        ->toBe([$payload['segment']['started_at'], $payload['segment']['ended_at'], 2500.0]);
+});
+
+it('replays a failure in a segment opened at the replay, with a root span of almost no duration', function () {
+    Carbon::setTestNow(now()->startOfSecond());
+    $id = emCrashedPath('run failure', StreamingMode::NONE);
+    $span = emMarker($id)[2]['span'];
+    $exporter = emTracing();
+    $started = TraceTime::now();
+
+    emPass();
+
+    expect($exporter->sent)->toHaveCount(1);
+    $root = collect($exporter->sent[0]['spans'])->firstWhere('id', $span);
+    expect($exporter->sent[0]['segment']['kind'])->toBe('continued')
+        ->and(TraceTime::parse($exporter->sent[0]['segment']['started_at']))->toBeGreaterThanOrEqual($started)
+        ->and($root['status'])->toBe('failed')
+        ->and($root['duration_ms'])->toBeLessThan(1000.0);
+});
+
+it('flushes the replay segment when a listener throws', function () {
+    Carbon::setTestNow(now()->startOfSecond());
+    Exceptions::fake();
+    emCrashedPath('skip', StreamingMode::NONE);
+    $exporter = emTracing();
+    Event::listen(GraphExecutionSkipped::class, fn () => throw new RuntimeException('listener broke'));
+
+    emPass();
+
+    expect($exporter->sent)->toHaveCount(1)->and($exporter->sent[0]['segment']['kind'])->toBe('continued');
+});
+
+// An app that has not migrated.
+
+it('warns on every pass of an app that has not migrated, and logs the warning once a day', function () {
+    emUnmigrate();
+    $logs = emLogs();
+    $queries = emQueries();
+
+    $passes = [emPass(), emPass()];
+
+    expect($passes[0])->toContain('Expired 0 execution(s).')->toContain('end marker migration')
+        ->and($passes[1])->toBe($passes[0])
+        ->and(emRepairLogs($logs, 'end marker migration'))->toHaveCount(1)
+        ->and(emSchemaChecks($queries))->toHaveCount(1);
+
+    Carbon::setTestNow(now()->addDay()->addSecond());
+    emPass();
+
+    expect(emRepairLogs($logs, 'end marker migration'))->toHaveCount(2);
 });

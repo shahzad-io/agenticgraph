@@ -325,6 +325,38 @@ trait EndsFailedExecution
         bool $reasonOnTerminal = false,
         bool $late = false,
     ): bool {
+        $error = StreamEventEnvelope::clientError($e);
+        $withReason = $reason !== null ? $error + ['reason' => $reason] : $error; // reason is optional, e.g. interrupt_expired
+
+        // A skip also names itself on the terminal and stream_close: a broadcast client gets no graph_failed live.
+        return $this->appendEndIfMissing(
+            $executionId, $streamId, $streaming, $executionOptions, $fallbackSeq, $late,
+            StreamLifecycleEventTypes::GRAPH_FAILED, $withReason,
+            StreamTerminalStatus::FAILED, $stateData, $reasonOnTerminal ? $withReason : $error,
+        );
+    }
+
+    /**
+     * The end frames of a run whose end is stored: the graph frame and the execution_terminal, of what the stream does
+     * not have yet. See appendFailedTerminalIfMissing(), which says when each write is made and what true means.
+     *
+     * @param  array<string, mixed>  $graphPayload
+     * @param  array<string, mixed>  $stateData
+     * @param  array<string, mixed>|null  $meta  of the terminal and of stream_close
+     */
+    private function appendEndIfMissing(
+        string $executionId,
+        string $streamId,
+        StreamingMode $streaming,
+        ExecutionOptions $executionOptions,
+        ?int $fallbackSeq,
+        bool $late,
+        string $graphType,
+        array $graphPayload,
+        StreamTerminalStatus $status,
+        array $stateData,
+        ?array $meta,
+    ): bool {
         // execution_terminal is always the last stored event, so checking the last one is enough.
         $store = app(StreamStoreInterface::class);
         $lastSeq = $store->lastSeq($streamId);
@@ -343,15 +375,11 @@ trait EndsFailedExecution
             startedAtUnix: time(),
             seq: max($lastSeq ?? $fallbackSeq ?? 0, $floor),
         );
-        $error = StreamEventEnvelope::clientError($e);
-        $withReason = $reason !== null ? $error + ['reason' => $reason] : $error; // reason is optional, e.g. interrupt_expired
-        // A skip also names itself on the terminal and stream_close: a broadcast client gets no graph_failed live.
-        $closing = $reasonOnTerminal ? $withReason : $error;
 
         $filter = $executionOptions->eventTypeFilter;
         $graphFrame = ! $late || ! (
             in_array($last?->type(), [StreamLifecycleEventTypes::GRAPH_COMPLETE, StreamLifecycleEventTypes::GRAPH_FAILED], true)
-            || (is_array($filter) && ! in_array(StreamLifecycleEventTypes::GRAPH_FAILED, $filter, true))
+            || (is_array($filter) && ! in_array($graphType, $filter, true))
         );
         if ($graphFrame) {
             if (! RunEndMarker::mayWrite($executionId)) {
@@ -363,19 +391,14 @@ trait EndsFailedExecution
                 null,
                 null,
                 null,
-                StreamLifecycleEventTypes::GRAPH_FAILED,
-                $withReason,
+                $graphType,
+                $graphPayload,
                 ++$session->seq,
                 null,
                 new \DateTimeImmutable,
             ));
         }
-        $terminal = StreamEventEnvelope::executionTerminal(
-            $session,
-            StreamTerminalStatus::FAILED,
-            $stateData,
-            $closing,
-        )->toStreamEvent();
+        $terminal = StreamEventEnvelope::executionTerminal($session, $status, $stateData, $meta)->toStreamEvent();
         if (! RunEndMarker::mayWrite($executionId)) {
             return false;
         }
@@ -383,7 +406,7 @@ trait EndsFailedExecution
         RunEndMarker::framesStored($executionId);
 
         // The terminal is stored; the live terminal and close are best effort, so a broadcaster that is down
-        // (for example Reverb) does not stop the failure from being recorded.
+        // (for example Reverb) does not stop the end from being recorded.
         if ($streaming === StreamingMode::BROADCAST) {
             try {
                 $sink = app(StreamSinkFactory::class)->broadcastSink($streamId);
@@ -391,7 +414,10 @@ trait EndsFailedExecution
                     $sink->emit($terminal);
                 }
                 if (RunEndMarker::mayWrite($executionId)) {
-                    $sink->close(StreamStatus::ERROR, $closing + ['final_state' => $stateData]);
+                    $sink->close(
+                        $status === StreamTerminalStatus::COMPLETED ? StreamStatus::SUCCESS : StreamStatus::ERROR,
+                        ($meta ?? []) + ['final_state' => $stateData],
+                    );
                 }
             } catch (\Throwable $broadcastError) {
                 Log::warning('AgenticGraph: stream close broadcast failed', [

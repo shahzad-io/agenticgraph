@@ -60,6 +60,10 @@ return [
         // frames and run end event before another one may take them over. Keep it more than twice the slowest stream store
         // or broadcast call. Minimum 10.
         'end_repair_grace' => env('AGENTICGRAPH_EXECUTION_END_REPAIR_GRACE', 60), // seconds
+        // agenticgraph:executions:expire repairs what is left of an end whose owner stopped. An end older than this, in
+        // seconds, is dropped: no frames and no event, also after the scheduler was off. Stream frames are also dropped
+        // past the stream store's lifetime (the Redis ttl, or retention.max_age_hours). Minimum 1.
+        'end_repair_max_age' => env('AGENTICGRAPH_EXECUTION_END_REPAIR_MAX_AGE', 86400), // seconds
         // agenticgraph:executions:prune (schedule it) deletes completed and failed runs older than this many days, with
         // their stream events, interrupts, batch results and checkpoints. Null or 0, the default, is off.
         'retention_days' => env('AGENTICGRAPH_EXECUTION_RETENTION_DAYS'),

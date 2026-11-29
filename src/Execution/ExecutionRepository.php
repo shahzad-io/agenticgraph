@@ -135,6 +135,28 @@ class ExecutionRepository implements ExecutionStore
         return $this->hasEndMarker() ? RunEndMarker::claimFrames($id, $this->executionsQuery(...)) : null;
     }
 
+    /**
+     * The ends the repair pass can take now, see RunEndMarker::due(). None without the marker columns.
+     *
+     * @internal
+     *
+     * @return array<int, object{id: string, end_claim: string, end_pending: string}>
+     */
+    public function dueEnds(int $limit): array
+    {
+        return $this->hasEndMarker() ? RunEndMarker::due($this->executionsQuery(...), $limit) : [];
+    }
+
+    /**
+     * The row of a run, as the repair pass reads it after it took over the end.
+     *
+     * @internal
+     */
+    public function endRow(string $id): ?\stdClass
+    {
+        return InstrumentationGate::internal(fn () => $this->executionsQuery()->useWritePdo()->where('id', $id)->first());
+    }
+
     private function executionsQuery(): Builder
     {
         return $this->db->table($this->table);

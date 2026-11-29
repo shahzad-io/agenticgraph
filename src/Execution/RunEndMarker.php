@@ -274,7 +274,34 @@ final class RunEndMarker
         return true;
     }
 
-    /** The end frames are stored. No statement: the event claim that follows writes it. */
+    /**
+     * The ends the repair pass can take now, oldest lease first.
+     *
+     * @param  \Closure(): Builder  $query
+     * @return array<int, object{id: string, end_claim: string, end_pending: string}>
+     */
+    public static function due(\Closure $query, int $limit): array
+    {
+        return InstrumentationGate::internal(fn () => $query()
+            ->useWritePdo()
+            ->where('end_pending_at', '<=', now())
+            ->whereIn('status', ['completed', 'failed'])
+            ->orderBy('end_pending_at')
+            ->limit($limit)
+            ->get(['id', 'end_claim', 'end_pending'])
+            ->all());
+    }
+
+    /** Gives up what is left of an end this process holds: the marker is cleared. */
+    public static function drop(string $executionId): void
+    {
+        $lease = self::$held[$executionId] ?? null;
+        if ($lease !== null && ! $lease['lost']) {
+            self::finish($executionId, ['frames' => false, 'event' => false] + $lease['data']);
+        }
+    }
+
+    /** No end frames remain: they are stored, or dropped by their age. No statement: the event claim that follows writes it. */
     public static function framesStored(string $executionId): void
     {
         if (isset(self::$held[$executionId])) {
@@ -307,6 +334,12 @@ final class RunEndMarker
         self::$withheld[$executionId] = true;
 
         return false;
+    }
+
+    /** True when claimEvent() refused this run's event. Unlike takeWithheld(), it keeps the answer. */
+    public static function withheld(string $executionId): bool
+    {
+        return isset(self::$withheld[$executionId]);
     }
 
     /**

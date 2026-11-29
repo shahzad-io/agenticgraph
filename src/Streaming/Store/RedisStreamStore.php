@@ -160,7 +160,7 @@ final class RedisStreamStore implements StreamStoreInterface
         }
         $key = $this->prefix.$streamId;
         $minId = $beforeSeq.'-0';
-        $removed = $this->connection->command('xtrim', [$key, 'MINID', $minId]);
+        $removed = $this->trimBelow($key, $minId);
         if ($removed === 0 || $removed === false) {
             $maxId = ($beforeSeq - 1).'-0';
             $entries = $this->connection->command('xrange', [$key, '0-0', $maxId]);
@@ -180,6 +180,20 @@ final class RedisStreamStore implements StreamStoreInterface
                     $this->connection->command('xdel', [$key, $ids]);
                 }
             }
+        }
+    }
+
+    /** XTRIM MINID. The two clients take its arguments differently. False or 0: the caller deletes the entries itself. */
+    private function trimBelow(string $key, string $minId): mixed
+    {
+        if ($this->connection instanceof PredisConnection) {
+            return $this->connection->command('xtrim', [$key, 'MINID', $minId]);
+        }
+
+        try {
+            return $this->connection->command('xtrim', [$key, $minId, false, true]); // threshold, approx, minid
+        } catch (\ArgumentCountError) {
+            return false; // phpredis 5 cannot send MINID
         }
     }
 

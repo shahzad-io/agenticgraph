@@ -9,7 +9,10 @@ return new class extends Migration
     public function up(): void
     {
         Schema::create('agenticgraph_checkpoints', function (Blueprint $table) {
-            $table->string('id')->primary();
+            // Declared as its own command, before the foreign keys: PostgreSQL refuses the self reference before the
+            // key exists. v0.1.0 wrote ->primary() on the column, so it never migrated on PostgreSQL.
+            $table->string('id');
+            $table->primary('id');
             $table->string('graph_name');
             $table->string('execution_id');
             $table->string('current_node');

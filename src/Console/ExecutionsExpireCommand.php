@@ -32,16 +32,22 @@ use Shahzad\AgenticGraph\Jobs\EndsFailedExecution;
  * execution_terminal, GraphExecutionFailed with a reason, and a final trace segment on the original root span. A
  * stream write or a listener that throws there is reported; the run stays failed and the command goes on.
  *
+ * Then the repair pass, for ends of any mode and any writer whose process stopped, or could not write, after the end
+ * was stored (see RunEndMarker): the stream frames that are missing, then the run end event, at most once, with
+ * replayed content (RecoveredRunEndException). It has its own --limit budget, drops ends past
+ * execution.end_repair_max_age, and needs the end marker migration; without it each pass warns.
+ *
  * ponytail: a single queued branch job (ExecuteNodeJob) that outlives timeout + grace without completing a node
  * reads as dead; give those jobs a $timeout from execution.timeout if that matters.
  */
 class ExecutionsExpireCommand extends Command
 {
     use EndsFailedExecution;
+    use RepairsRunEnds;
 
-    protected $signature = 'agenticgraph:executions:expire {--limit=500 : Most executions to expire in one run}';
+    protected $signature = 'agenticgraph:executions:expire {--limit=500 : Most executions to expire, and most run ends to repair, in one run}';
 
-    protected $description = 'Fail queued executions no worker picked up and running executions whose worker died';
+    protected $description = 'Fail queued executions no worker picked up and running executions whose worker died, and repair run ends';
 
     private int $queuedAfter = 300;
 
@@ -54,9 +60,10 @@ class ExecutionsExpireCommand extends Command
 
         app(ExecutionRepository::class)->hasEndMarker(); // checked before any expiry transaction
 
+        $limit = max(1, (int) $this->option('limit'));
         $due = $this->staleQuery()
             ->orderBy('id')
-            ->limit(max(1, (int) $this->option('limit')))
+            ->limit($limit)
             ->pluck('id');
 
         $expired = 0;
@@ -81,6 +88,7 @@ class ExecutionsExpireCommand extends Command
         }
 
         $this->info("Expired {$expired} execution(s).");
+        $this->repairRunEnds($limit);
 
         return self::SUCCESS;
     }

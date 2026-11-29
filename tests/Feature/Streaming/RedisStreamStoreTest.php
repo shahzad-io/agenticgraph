@@ -1,6 +1,7 @@
 <?php
 
 use Illuminate\Log\Events\MessageLogged;
+use Illuminate\Redis\Events\CommandExecuted;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Redis;
 use Shahzad\AgenticGraph\Contracts\StateContract;
@@ -96,6 +97,26 @@ it('trims to max_len', function (string $client) {
     }
 
     expect($store->firstSeq('s1'))->toBe(2)->and($store->lastSeq('s1'))->toBe(3);
+})->with('redis clients');
+
+it('truncates with one XTRIM that Redis accepts', function (string $client) {
+    $store = rssStore($client);
+    foreach (range(1, 6) as $seq) {
+        $store->append(rssEvent('s1', $seq));
+    }
+    // The store's connection was resolved before events were on, so the listener goes on that instance.
+    $connection = Redis::connection();
+    $connection->setEventDispatcher(app('events'));
+    $commands = new ArrayObject;
+    Event::listen(CommandExecuted::class, fn (CommandExecuted $e) => $commands[] = $e->command);
+
+    $store->truncate('s1', 4);
+
+    expect($commands->getArrayCopy())->toBe(['xtrim']) // no XRANGE and XDEL fallback
+        ->and(array_column(rssRead($store, 's1'), 0))->toBe([4, 5, 6]);
+    if ($client === 'phpredis') {
+        expect($connection->client()->getLastError())->toBeNull();
+    }
 })->with('redis clients');
 
 it('reads with a blocking read, and waits when there is nothing new', function (string $client, string $prefix) {
