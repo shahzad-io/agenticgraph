@@ -7,13 +7,18 @@ namespace Shahzad\AgenticGraph\Events;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Queue\SerializesModels;
 use Shahzad\AgenticGraph\Contracts\StateContract;
+use Shahzad\AgenticGraph\Exceptions\ExceptionSnapshot;
 
 /**
- * Dispatched when a node execution fails (before retry or final failure).
+ * Dispatched when a node execution fails (before retry or final failure). A sync listener gets the node's exception. A
+ * queued listener gets a snapshot of it (class, originalClass, message, code, file, line), so an instanceof check for
+ * its class does not match there.
  */
 class NodeExecutionFailed implements ShouldQueue
 {
-    use SerializesModels;
+    use SerializesModels {
+        __serialize as private serializeProperties;
+    }
 
     public function __construct(
         public readonly string $executionId,
@@ -32,4 +37,14 @@ class NodeExecutionFailed implements ShouldQueue
         // Where it failed: middleware_before, node or middleware_after.
         public readonly ?string $stage = null,
     ) {}
+
+    /**
+     * The exception goes into a queue payload as a snapshot: its trace can hold closures.
+     *
+     * @return array<string, mixed>
+     */
+    public function __serialize(): array
+    {
+        return ['exception' => ExceptionSnapshot::of($this->exception)] + $this->serializeProperties();
+    }
 }

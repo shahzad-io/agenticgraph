@@ -12,12 +12,18 @@ use Illuminate\Support\Facades\Bus;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Exceptions;
+use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Schema;
+use Prism\Prism\Exceptions\PrismException;
 use Shahzad\AgenticGraph\Contracts\StateContract;
 use Shahzad\AgenticGraph\Events\GraphExecutionCompleted;
 use Shahzad\AgenticGraph\Events\GraphExecutionFailed;
 use Shahzad\AgenticGraph\Events\GraphExecutionSkipped;
 use Shahzad\AgenticGraph\Events\InterruptExpired;
+use Shahzad\AgenticGraph\Events\LlmCallFailed;
+use Shahzad\AgenticGraph\Events\NodeExecutionFailed;
+use Shahzad\AgenticGraph\Events\RouteFellBack;
+use Shahzad\AgenticGraph\Events\ToolCallCaptured;
 use Shahzad\AgenticGraph\Exceptions\ExceptionSnapshot;
 use Shahzad\AgenticGraph\Exceptions\InterruptExpiredException;
 use Shahzad\AgenticGraph\Exceptions\QueuedRunSkippedException;
@@ -1888,8 +1894,8 @@ it('warns on every pass of an app that has not migrated, and logs the warning on
     expect(emRepairLogs($logs, 'end marker migration'))->toHaveCount(2);
 });
 
-// Queued listeners of run-ending events, with zend.exception_ignore_args=Off: the trace of an exception then holds the
-// arguments of every frame, closures too, and PHP cannot serialize a closure.
+// Queued listeners of run ends and of failure events, with zend.exception_ignore_args=Off: the trace of an exception then
+// holds the arguments of every frame, closures too, and PHP cannot serialize a closure.
 
 /** A queued listener, as an app writes one: what it gets went through the queue payload. */
 class EmQueuedListener implements ShouldQueue
@@ -1920,13 +1926,26 @@ class EmClosureTraceNode extends EmNode
     }
 }
 
+/** A model call that the test makes fail. */
+class EmLlmProbeNode extends PrismNode
+{
+    public function execute(StateContract $state): StateContract
+    {
+        return $state;
+    }
+
+    public function call(): mixed
+    {
+        return $this->llm()->prompt('hi')->text();
+    }
+}
+
 /**
- * Registers a sync listener, then the queued one, ends a run on $path (live, or crashed and then replayed by the repair
- * pass), and works the listener queue.
+ * A database queue for EmQueuedListener, behind a sync listener of $event.
  *
- * @return array{sync: list<object>, queued: list<object>, errors: list<string>}
+ * @return array{sync: ArrayObject<int, object>, errors: ArrayObject<int, string>}
  */
-function emListen(string $event, string $path, bool $replayed): array
+function emListenerQueue(string $event): array
 {
     config()->set('queue.connections.database', ['driver' => 'database', 'connection' => 'testing', 'table' => 'jobs', 'queue' => 'default', 'retry_after' => 90]);
     config()->set('queue.failed.driver', 'null');
@@ -1951,6 +1970,24 @@ function emListen(string $event, string $path, bool $replayed): array
     });
     Exceptions::fake();
     Carbon::setTestNow(now()->startOfSecond());
+
+    return ['sync' => $sync, 'errors' => $errors];
+}
+
+function emWorkListeners(): void
+{
+    Artisan::call('queue:work', ['connection' => 'database', '--queue' => 'listeners', '--stop-when-empty' => true, '--sleep' => 0, '--memory' => 2048]);
+}
+
+/**
+ * Registers a sync listener, then the queued one, ends a run on $path (live, or crashed and then replayed by the repair
+ * pass), and works the listener queue.
+ *
+ * @return array{sync: list<object>, queued: list<object>, errors: list<string>}
+ */
+function emListen(string $event, string $path, bool $replayed): array
+{
+    ['sync' => $sync, 'errors' => $errors] = emListenerQueue($event);
     $bus = Bus::getFacadeRoot();
 
     $end = match ($path) {
@@ -1989,12 +2026,12 @@ function emListen(string $event, string $path, bool $replayed): array
         $end();
     }
     Bus::swap($bus); // emQueued() fakes the bus, and the worker runs a queued listener through it
-    Artisan::call('queue:work', ['connection' => 'database', '--queue' => 'listeners', '--stop-when-empty' => true, '--sleep' => 0, '--memory' => 2048]);
+    emWorkListeners();
 
     return ['sync' => $sync->getArrayCopy(), 'queued' => EmQueuedListener::$received, 'errors' => $errors->getArrayCopy()];
 }
 
-describe('queued listeners of run-ending events, with zend.exception_ignore_args=Off', function () {
+describe('queued listeners, with zend.exception_ignore_args=Off', function () {
     beforeEach(function () {
         $this->ignoreArgs = ini_set('zend.exception_ignore_args', '0');
         EmClosureTraceNode::$message = 'node broke';
@@ -2048,6 +2085,83 @@ describe('queued listeners of run-ending events, with zend.exception_ignore_args
         expect([$twice->exception->class, $twice->exception->originalClass, $twice->exception->getCode()])
             ->toBe([PDOException::class, PDOException::class, '42S02']);
     });
+
+    it('gives a queued NodeExecutionFailed listener a snapshot, and keeps the node error', function (string $message) {
+        EmClosureTraceNode::$message = $message;
+        ['sync' => $sync, 'errors' => $errors] = emListenerQueue(NodeExecutionFailed::class);
+        emGraph('em-closure', EmClosureTraceNode::class);
+
+        $thrown = null;
+        try {
+            AgenticGraph::execute('em-closure', new State, emOptions());
+        } catch (Throwable $e) {
+            $thrown = $e;
+        }
+        emWorkListeners();
+
+        expect([$thrown?->getMessage(), $thrown !== null ? $thrown::class : null])->toBe([$message, RuntimeException::class])
+            ->and($sync->count())->toBeGreaterThan(0)
+            ->and(EmQueuedListener::$received)->toHaveCount($sync->count());
+
+        foreach (EmQueuedListener::$received as $i => $queued) {
+            $original = $sync[$i]->exception;
+            expect(fn () => serialize($original))->toThrow(Exception::class, 'is not allowed')
+                ->and($queued->exception)->toBeInstanceOf(ExceptionSnapshot::class)
+                ->and([$queued->exception->class, $queued->exception->originalClass, $queued->exception->getMessage(), $queued->exception->getCode(), $queued->exception->getFile(), $queued->exception->getLine()])
+                ->toBe([RuntimeException::class, RuntimeException::class, mb_scrub($message, 'UTF-8'), 7, $original->getFile(), $original->getLine()])
+                ->and($queued->exception->getTrace())->toBe([])
+                ->and([$queued->executionId, $queued->spanId, $queued->nodeName, $queued->durationMs, $queued->retryAttempt, $queued->willRetry, $queued->nodeType, $queued->attemptOf, $queued->stage, $queued->parentSpanId, $queued->state->toArray()])
+                ->toBe([$sync[$i]->executionId, $sync[$i]->spanId, $sync[$i]->nodeName, $sync[$i]->durationMs, $sync[$i]->retryAttempt, $sync[$i]->willRetry, $sync[$i]->nodeType, $sync[$i]->attemptOf, $sync[$i]->stage, $sync[$i]->parentSpanId, $sync[$i]->state->toArray()])
+                ->and($queued->startedAt)->toEqual($sync[$i]->startedAt);
+        }
+        expect($errors->getArrayCopy())->toBe([]);
+    })->with(['a closure in the trace' => 'node broke', 'invalid UTF-8 in the message' => "bad \xB1 byte"]);
+
+    it('gives a queued LlmCallFailed listener a snapshot, and keeps the provider error', function (string $message) {
+        ['sync' => $sync] = emListenerQueue(LlmCallFailed::class);
+        Http::fake(function () use ($message): never {
+            throw (fn (Closure $argument): PrismException => new PrismException($message))(fn () => null);
+        });
+
+        $thrown = null;
+        try {
+            (new EmLlmProbeNode)->call();
+        } catch (Throwable $e) {
+            $thrown = $e;
+        }
+        emWorkListeners();
+
+        expect($sync->count())->toBe(1)
+            ->and($thrown?->getMessage())->toBe($sync[0]->exception->getMessage())
+            ->and($thrown)->toBe($sync[0]->exception)
+            ->and(fn () => serialize($thrown))->toThrow(Exception::class, 'is not allowed')
+            ->and(EmQueuedListener::$received)->toHaveCount(1);
+
+        $queued = EmQueuedListener::$received[0];
+        expect($queued->exception)->toBeInstanceOf(ExceptionSnapshot::class)
+            ->and([$queued->exception->class, $queued->exception->originalClass, $queued->exception->getMessage(), $queued->exception->getFile(), $queued->exception->getLine()])
+            ->toBe([$thrown::class, $thrown::class, mb_scrub($thrown->getMessage(), 'UTF-8'), $thrown->getFile(), $thrown->getLine()])
+            ->and($queued->exception->getTrace())->toBe([]);
+        // Every other property, also after a queued listener serializes the event again.
+        $others = fn (object $event): array => array_diff_key(get_object_vars($event), ['exception' => true]);
+        expect($others($queued))->toEqual($others($sync[0]))
+            ->and($others(unserialize(serialize($queued))))->toEqual($others($sync[0]));
+    })->with(['a closure in the trace' => 'provider down', 'invalid UTF-8 in the message' => "provider \xB1 down"]);
+
+    it('queues an event with invalid UTF-8 in its error text', function (string $event, Closure $make, string $property) {
+        ['sync' => $sync] = emListenerQueue($event);
+
+        event($make("bad \xB1 byte"));
+        emWorkListeners();
+
+        expect(EmQueuedListener::$received)->toHaveCount(1)
+            ->and([EmQueuedListener::$received[0]->$property, $sync[0]->$property])
+            ->toBe(array_fill(0, 2, mb_scrub("bad \xB1 byte", 'UTF-8')))
+            ->and($make(null)->$property)->toBeNull();
+    })->with([
+        'ToolCallCaptured' => [ToolCallCaptured::class, fn (?string $text) => new ToolCallCaptured('id', null, 'search', null, 'local', null, null, 1.0, new DateTimeImmutable, status: 'failed', errorType: 'tool_error', errorMessage: $text), 'errorMessage'],
+        'RouteFellBack' => [RouteFellBack::class, fn (?string $text) => new RouteFellBack('Router', 'default', 'routing_failed', $text), 'error'],
+    ]);
 
     // A guard, which passes without the fix too: this event carries no exception.
     it('gives a queued InterruptExpired listener the event', function (bool $replayed) {

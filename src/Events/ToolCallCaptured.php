@@ -11,6 +11,9 @@ class ToolCallCaptured implements ShouldQueue
 {
     use SerializesModels;
 
+    /** Bytes that are not valid UTF-8 are replaced: Laravel's queue payload refuses them. */
+    public readonly ?string $errorMessage;
+
     public function __construct(
         public readonly string $executionId,
         public readonly ?string $spanId,
@@ -25,8 +28,10 @@ class ToolCallCaptured implements ShouldQueue
         public readonly ?string $toolRequestId = null,
         public readonly string $status = 'success',
         public readonly ?string $errorType = null,
-        public readonly ?string $errorMessage = null,
+        ?string $errorMessage = null,
         public readonly ?string $toolSpanId = null,
         public readonly bool $spanAlreadyExported = false,
-    ) {}
+    ) {
+        $this->errorMessage = $errorMessage === null ? null : mb_scrub($errorMessage, 'UTF-8');
+    }
 }

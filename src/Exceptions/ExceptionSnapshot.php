@@ -5,9 +5,10 @@ declare(strict_types=1);
 namespace Shahzad\AgenticGraph\Exceptions;
 
 /**
- * What a queued listener gets in place of the exception of a run-ending event: its class names, message, code, file and
- * line. It has no trace and no previous exception, so it can always be serialized. A trace can hold closures and open
- * connections, and Laravel's queue payload refuses a message with invalid UTF-8.
+ * What a queued listener gets in place of the exception of an event (GraphExecutionFailed, NodeExecutionFailed,
+ * LlmCallFailed): its class names, message, code, file and line. It has no trace and no previous exception, so it can
+ * always be serialized. A trace can hold closures and open connections, and Laravel's queue payload refuses a message
+ * with invalid UTF-8.
  *
  * @internal created by the event when it is serialized
  */
