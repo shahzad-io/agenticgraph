@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.5.1 - unreleased
+
+One fix. No migration, no config change, no public signature change.
+
+### Fixed
+
+- **Generated execution ids now sort in the order they were created** (also present in 0.5.0 and earlier). The time part was a float, with up to 4 decimals and no trailing zeros, so an id made at `.1` sorted after one made at `.1001`. `agenticgraph:executions:expire` takes stale runs in id order, so with `--limit` it could take a newer run first. The time part now always has 6 decimals: `exec_1793538511.100000_{16 hex}`. An id is still an opaque string: do not parse it.
+  - **Stored ids do not change.** A new id made more than 1.0001 seconds after an old one sorts after it. Closer than that, as in a rolling deploy, the newer one can sort first. In the expire command this only changes which of those two runs a `--limit` pass takes first.
+  - The order is that of the clock of the server that made the id. A caller-supplied id sorts as you wrote it.
+  - The time now comes from Carbon, so `Carbon::setTestNow()` and `travelTo()` in your tests also set the time part.
+
 ## 0.5.0 - 2026-11-29
 
 Run ends can be repaired, a failed queued run is recorded as a failed job, and a sync resume tells your interrupt handler. One migration, two optional config keys, one new exception class, no public signature change. The stream wire contract is unchanged. Read **Behavior changes** and **Upgrade** before you update.
