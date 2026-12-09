@@ -4,7 +4,10 @@ use Illuminate\Database\QueryException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\File;
 use Shahzad\AgenticGraph\Execution\ExecutionRepository;
+use Shahzad\AgenticGraph\Graph\GraphBuilder;
+use Shahzad\AgenticGraph\State\State;
 use Shahzad\AgenticGraph\Threads\ThreadSchema;
+use Shahzad\AgenticGraph\Threads\ThreadSession;
 use Shahzad\AgenticGraph\Threads\ThreadStore;
 
 /**
@@ -73,4 +76,17 @@ it('reads a thread through the write connection when the read connection is empt
         ->toThrow(QueryException::class, 'no such table')
         ->and($store->get('t-split')?->state)->toBe(['goal' => 'refund'])
         ->and($store->get('t-never-written'))->toBeNull();
+});
+
+it('opens a thread through the write connection when the read connection is empty', function () {
+    $graph = GraphBuilder::create('split-chat')
+        ->thread(SplitThread::class)->addNode('a', FxTurnNode::class)->setEntryPoint('a')->addExitPoint('a')->build();
+    app(ThreadStore::class)->save('t-open', SplitThread::class, ['goal' => 'none'], ['goal' => 'refund'], 0);
+
+    // A late replica would show no row: the run would then start from the defaults and fail its save with a conflict.
+    $opened = ThreadSession::open($graph, new State, 't-open');
+
+    expect($opened->get('thread'))->toBe(['goal' => 'refund'])
+        ->and($opened->get('_thread.version'))->toBe(1)
+        ->and($opened->get('_thread.id'))->toBe('t-open');
 });

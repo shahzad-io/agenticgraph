@@ -8,6 +8,7 @@ use Illuminate\Support\Facades\Log;
 use Shahzad\AgenticGraph\Contracts\EdgeInterface;
 use Shahzad\AgenticGraph\Contracts\NodeInterface;
 use Shahzad\AgenticGraph\Contracts\RouterInterface;
+use Shahzad\AgenticGraph\Threads\ThreadSchema;
 
 class Graph
 {
@@ -39,6 +40,9 @@ class Graph
      */
     public readonly array $annotations;
 
+    /** The schema of the conversation thread that a run of this graph loads and saves, or null for a graph without one. */
+    public readonly ?string $threadSchema;
+
     /**
      * @param  array<int, string>  $exitPoints
      * @param  array<string, NodeInterface>  $nodes
@@ -46,8 +50,9 @@ class Graph
      * @param  array<string, mixed>  $metadata
      * @param  array<string, string>  $joins
      * @param  array<string, mixed>  $annotations
+     * @param  class-string<ThreadSchema>|null  $threadSchema
      */
-    public function __construct(string $name, string $description, string $entryPoint, array $exitPoints, array $nodes, array $edges, array $metadata = [], array $joins = [], array $annotations = [])
+    public function __construct(string $name, string $description, string $entryPoint, array $exitPoints, array $nodes, array $edges, array $metadata = [], array $joins = [], array $annotations = [], ?string $threadSchema = null)
     {
         $this->name = $name;
         $this->description = $description;
@@ -58,6 +63,7 @@ class Graph
         $this->metadata = $metadata;
         $this->joins = $joins;
         $this->annotations = $annotations;
+        $this->threadSchema = $threadSchema;
     }
 
     public function getNode(string $name): NodeInterface

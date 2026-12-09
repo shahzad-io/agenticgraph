@@ -7,6 +7,7 @@ namespace Shahzad\AgenticGraph\Graph;
 use Illuminate\Container\Container;
 use Shahzad\AgenticGraph\Contracts\NodeInterface;
 use Shahzad\AgenticGraph\Contracts\RouterInterface;
+use Shahzad\AgenticGraph\Threads\ThreadSchema;
 use Shahzad\AgenticGraph\Tracing\Annotations;
 
 class GraphBuilder
@@ -45,6 +46,9 @@ class GraphBuilder
 
     /** @var array<string, array{label?: string, description?: string, human_input?: list<string>}> */
     protected array $nodeAnnotations = [];
+
+    /** @var class-string<ThreadSchema>|null */
+    protected ?string $threadSchema = null;
 
     public static function create(string $name): self
     {
@@ -228,6 +232,22 @@ class GraphBuilder
         return $this;
     }
 
+    /**
+     * Gives the graph conversation state across runs. A run of this graph starts with a thread id: it loads the thread
+     * into the state key `thread` and saves it with the run end.
+     *
+     * @param  class-string<ThreadSchema>  $schema
+     */
+    public function thread(string $schema): self
+    {
+        if (! is_subclass_of($schema, ThreadSchema::class)) {
+            throw new InvalidGraphException("thread() takes a class that extends ThreadSchema, got {$schema}");
+        }
+        $this->threadSchema = $schema;
+
+        return $this;
+    }
+
     public function withMetadata(string $key, mixed $value): self
     {
         $this->metadata[$key] = $value;
@@ -270,6 +290,7 @@ class GraphBuilder
             $metadata,
             $this->joins,
             $annotations,
+            $this->threadSchema,
         );
         $graph->validate();
 

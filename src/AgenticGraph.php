@@ -102,11 +102,16 @@ class AgenticGraph
         return $this->executor()->executeWithOptions($graph, $state, $options);
     }
 
-    public function run(string $name, StateContract $state): ExecutionHandle
+    /**
+     * @param  string|null  $thread  the conversation thread to load and save, for a graph that has GraphBuilder::thread().
+     *                               The app must check that the visitor owns it: the core never takes an id from HTTP.
+     */
+    public function run(string $name, StateContract $state, ?string $thread = null): ExecutionHandle
     {
         return $this->execute($name, $state, new ExecutionOptions(
             mode: ExecutionMode::SYNC,
             streaming: StreamingMode::NONE,
+            thread: $thread,
         ));
     }
 

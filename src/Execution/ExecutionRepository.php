@@ -359,12 +359,14 @@ class ExecutionRepository implements ExecutionStore
      * missing or already ended (for example failed by agenticgraph:executions:expire while its worker still ran).
      *
      * @param  array<string, mixed>  $finalState
+     * @param  (\Closure(): mixed)|null  $inTransaction  what must be stored with the run end, for example the thread save. It
+     *                                                   runs only when this call ended the run.
      */
-    public function completed(string $id, array $finalState, float $duration): bool
+    public function completed(string $id, array $finalState, float $duration, ?\Closure $inTransaction = null): bool
     {
         $current = $this->getStatus($id);
         $marker = $this->newEndMarker($id, 'completed');
-        $updated = InstrumentationGate::internal(fn () => $this->db->table($this->table)
+        $end = fn (): bool => $this->db->table($this->table)
             ->where('id', $id)
             ->whereNotIn('status', ['completed', 'failed'])
             ->update([
@@ -373,13 +375,26 @@ class ExecutionRepository implements ExecutionStore
                 'duration' => $duration,
                 'completed_at' => now(),
                 'updated_at' => now(),
-            ] + $marker)) > 0;
+            ] + $marker) > 0;
+        // With a closure (the thread save) the run end and the closure are one transaction. The closure runs only when this
+        // call ended the run; if it throws, the run row stays as it was and the exception leaves here unchanged.
+        $updated = InstrumentationGate::internal(fn () => $inTransaction === null
+            ? $end()
+            : $this->db->transaction(function () use ($end, $inTransaction): bool {
+                $updated = $end();
+                if ($updated) {
+                    $inTransaction();
+                }
+
+                return $updated;
+            }));
         if ($updated) {
-            $this->holdEndMarker($id, $marker);
+            $this->holdEndMarker($id, $marker); // after the commit
         }
         // A row that does not exist has nothing to protect (a handle-only run); only an ended row, or the deleted row
-        // of a queued run, is refused.
-        $ok = $updated || ($current === null && ! isset(self::$queuedRuns[$id]));
+        // of a queued run, is refused. A run with a thread save is refused too: with no row the closure did not run,
+        // and a run must not report success with its thread unsaved.
+        $ok = $updated || ($current === null && ! isset(self::$queuedRuns[$id]) && $inTransaction === null);
 
         if ((bool) config('agenticgraph.logging.enabled', true)) {
             $ok

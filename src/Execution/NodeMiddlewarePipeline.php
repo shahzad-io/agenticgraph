@@ -10,10 +10,12 @@ use Shahzad\AgenticGraph\Contracts\NodeInterface;
 use Shahzad\AgenticGraph\Contracts\StateContract;
 use Shahzad\AgenticGraph\Events\NodeExecutionFailed;
 use Shahzad\AgenticGraph\Exceptions\ExecutionEndedException;
+use Shahzad\AgenticGraph\Exceptions\ThreadException;
 use Shahzad\AgenticGraph\Middleware\LoggingMiddleware;
 use Shahzad\AgenticGraph\Middleware\TimingMiddleware;
 use Shahzad\AgenticGraph\Middleware\ValidationMiddleware;
 use Shahzad\AgenticGraph\Streaming\StreamContext;
+use Shahzad\AgenticGraph\Threads\ThreadSession;
 use Shahzad\AgenticGraph\Tracing\TraceContext;
 use Shahzad\AgenticGraph\Tracing\TraceTime;
 
@@ -98,6 +100,7 @@ final class NodeMiddlewarePipeline
                     try {
                         $node->onBefore($state);
                         $result = $node->execute($state);
+                        ThreadSession::check($state, $result); // inside the attempt: a ThreadException is not retried
                         $node->onAfter($state, $result);
 
                         return $result;
@@ -105,8 +108,9 @@ final class NodeMiddlewarePipeline
                         // A deleted queued run: no retry and no failure event.
                         ExecutionRepository::stopIfDeletedQueuedRun($executionId);
                         $durationMs = (microtime(true) - $attemptStart) * 1000;
-                        // An execution that ended elsewhere (expired) is never retried: the worker must stop.
-                        $willRetry = $attempt <= $max && ! $e instanceof ExecutionEndedException && $node->shouldRetry($e);
+                        // An execution that ended elsewhere (expired) is never retried: the worker must stop. Neither is a
+                        // thread error: the same state would fail the same way.
+                        $willRetry = $attempt <= $max && ! $e instanceof ExecutionEndedException && ! $e instanceof ThreadException && $node->shouldRetry($e);
 
                         if ($this->container->bound(StreamContext::class)) {
                             $streamContext = $this->container->make(StreamContext::class);
