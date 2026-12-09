@@ -42,6 +42,7 @@ use Prism\Relay\Facades\Relay;
 use Shahzad\AgenticGraph\Contracts\PrismClient;
 use Shahzad\AgenticGraph\Events\LlmCallFailed;
 use Shahzad\AgenticGraph\Events\ReasoningNotDisabled;
+use Shahzad\AgenticGraph\Events\ThreadPatchRejected;
 use Shahzad\AgenticGraph\Events\TokensUsed;
 use Shahzad\AgenticGraph\Events\ToolCallCaptured;
 use Shahzad\AgenticGraph\Exceptions\MissingModelException;
@@ -52,7 +53,11 @@ use Shahzad\AgenticGraph\Prompts\MessageSerializer;
 use Shahzad\AgenticGraph\Streaming\PrismStreamAdapter;
 use Shahzad\AgenticGraph\Streaming\StreamContext;
 use Shahzad\AgenticGraph\Testing\LlmFake;
+use Shahzad\AgenticGraph\Threads\PatchRefused;
+use Shahzad\AgenticGraph\Threads\ThreadScope;
+use Shahzad\AgenticGraph\Tools\StatePatch;
 use Shahzad\AgenticGraph\Tools\TerminalResult;
+use Shahzad\AgenticGraph\Tools\ToolReply;
 use Shahzad\AgenticGraph\Tools\ToolRunResult;
 use Shahzad\AgenticGraph\Tracing\CaptureDepth;
 use Shahzad\AgenticGraph\Tracing\TraceContext;
@@ -106,6 +111,13 @@ final class LlmExecutor
      * @var array<string, array<string, mixed>>
      */
     private array $terminalData = [];
+
+    /**
+     * The state patches that the tool wrapper accepted in the current request, in call order.
+     *
+     * @var list<StatePatch>
+     */
+    private array $patches = [];
 
     /**
      * @param  array<string, mixed>  $providerOptions  the node's
@@ -332,6 +344,7 @@ final class LlmExecutor
         $this->toolsWrapped = false;
         $this->terminalTools = $call->terminalTools;
         $this->terminalData = [];
+        $this->patches = [];
         $startTime = microtime(true);
         $settings = $this->settings($call);
         [$provider, $modelName] = self::parseModel($settings['model']['value']);
@@ -820,6 +833,7 @@ final class LlmExecutor
             terminalTool: $terminal?->toolName,
             terminalData: $terminal !== null ? $this->terminalData[$this->toolOutcomeKey($terminal->toolName, $terminal->args)] ?? [] : [],
             heldText: $terminal !== null && $call->holdStepText,
+            patches: $this->patches,
         );
     }
 
@@ -1229,14 +1243,16 @@ final class LlmExecutor
         ], CaptureDepth::toolArgsForSpan($args));
 
         try {
-            $output = Trace::span($toolName, function () use ($tool, $args, &$toolSpanId): string|ToolOutput|ToolError {
+            $output = Trace::span($toolName, function () use ($tool, $toolName, $args, &$toolSpanId): string|ToolOutput|ToolError {
                 $toolSpanId = TraceContext::tryGet()?->getSpanId();
+                $output = $tool->handle(...$args);
+                $this->acceptPatch($tool, $toolName, $output); // inside the span: a refused patch fails the tool span
 
-                return $tool->handle(...$args);
+                return $output;
             }, $attributes, 'tool');
         } catch (\Throwable $e) {
             $this->toolErrors[$this->toolOutcomeKey($toolName, $args)][] = $e->getMessage();
-            $this->dispatchWrappedToolCallEvent($toolName, $toolType, $args, null, (microtime(true) - $start) * 1000, $startedAt, 'failed', get_class($e), $e->getMessage(), $toolSpanId);
+            $this->dispatchWrappedToolCallEvent($toolName, $toolType, $args, null, (microtime(true) - $start) * 1000, $startedAt, 'failed', $e instanceof PatchRefused ? 'thread_patch' : get_class($e), $e->getMessage(), $toolSpanId);
             throw $e;
         }
 
@@ -1263,6 +1279,65 @@ final class LlmExecutor
         }
 
         return $output;
+    }
+
+    /**
+     * The state patch of a tool that returned: a ToolReply or a TerminalResult with a StatePatch. A tool that failed (an
+     * ERROR text) adds none. A concurrent() tool is refused: its handler runs in a child process, so a patch could not
+     * come back. In a thread run the scope checks it (ThreadScope::accept()); without a thread it is only listed.
+     *
+     * @throws PatchRefused the patch is refused: the tool call fails and the model sees PatchRefused::MESSAGE
+     */
+    private function acceptPatch(Tool $tool, string $toolName, string|ToolOutput|ToolError $output): void
+    {
+        if (! $output instanceof ToolReply && ! $output instanceof TerminalResult) {
+            return;
+        }
+        $patch = $output->patch;
+        if ($patch === null || $patch->toArray() === [] || $this->detectToolError($output->result)[0] === 'failed') {
+            return;
+        }
+
+        $scope = ThreadScope::current();
+        try {
+            if ($tool->isConcurrent()) {
+                throw new PatchRefused('concurrent_tool', null, "Tool [{$toolName}] is concurrent(): it runs in a child process, so its state patch cannot come back. Remove the patch or concurrent().");
+            }
+            $scope?->accept($patch);
+        } catch (PatchRefused $refused) {
+            $this->announceRefusal($scope, $toolName, $refused);
+
+            throw $refused;
+        }
+
+        $this->patches[] = $patch;
+    }
+
+    /**
+     * Tells the developer why a patch was refused: the log, and ThreadPatchRejected when a thread run is active. A
+     * listener that throws is reported and does not change the refusal.
+     */
+    private function announceRefusal(?ThreadScope $scope, string $toolName, PatchRefused $refused): void
+    {
+        if ((bool) config('agenticgraph.logging.enabled', true)) {
+            Log::warning('AgenticGraph: a tool patch was refused. The model saw '.PatchRefused::MESSAGE.'.', [
+                'execution_id' => $scope?->executionId,
+                'thread_id' => $scope?->threadId,
+                'node' => $this->nodeName,
+                'tool' => $toolName,
+                'reason' => $refused->reason,
+                'field' => $refused->field,
+                'message' => $refused->detail,
+            ]);
+        }
+        if ($scope === null) {
+            return;
+        }
+        try {
+            $this->events->dispatch(new ThreadPatchRejected($scope->executionId, $scope->threadId, $scope->node, $toolName, $refused->reason, $refused->field, $refused->detail));
+        } catch (\Throwable $error) {
+            report($error);
+        }
     }
 
     /**

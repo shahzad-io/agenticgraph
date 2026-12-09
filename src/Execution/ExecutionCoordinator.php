@@ -207,7 +207,7 @@ class ExecutionCoordinator
                         $nodeResult['inputState'],
                         $state,
                         $nodeResult['duration'],
-                        ['node_type' => $nodeResult['node']::class, 'attempt' => $nodeResult['attempt'], 'attempt_of' => $nodeResult['attemptOf']],
+                        ['node_type' => $nodeResult['node']::class, 'attempt' => $nodeResult['attempt'], 'attempt_of' => $nodeResult['attemptOf'], ...$nodeResult['metadata']],
                         $spanId,
                         $nodeResult['startedAt'],
                         $nodeResult['parentSpanId'] ?? null
@@ -640,7 +640,7 @@ class ExecutionCoordinator
                         $nodeResult['inputState'],
                         $state,
                         $nodeResult['duration'],
-                        ['node_type' => $nodeResult['node']::class, 'attempt' => $nodeResult['attempt'], 'attempt_of' => $nodeResult['attemptOf']],
+                        ['node_type' => $nodeResult['node']::class, 'attempt' => $nodeResult['attempt'], 'attempt_of' => $nodeResult['attemptOf'], ...$nodeResult['metadata']],
                         $nodeResult['spanId'],
                         $nodeResult['startedAt'],
                         $nodeResult['parentSpanId'] ?? null
@@ -759,7 +759,7 @@ class ExecutionCoordinator
                         $nodeResult['inputState'],
                         $state,
                         $nodeResult['duration'],
-                        ['node_type' => $nodeResult['node']::class, 'attempt' => $nodeResult['attempt'], 'attempt_of' => $nodeResult['attemptOf']],
+                        ['node_type' => $nodeResult['node']::class, 'attempt' => $nodeResult['attempt'], 'attempt_of' => $nodeResult['attemptOf'], ...$nodeResult['metadata']],
                         $nodeResult['spanId'],
                         $nodeResult['startedAt'],
                         $nodeResult['parentSpanId'] ?? null
@@ -846,7 +846,8 @@ class ExecutionCoordinator
      *     startedAt: \DateTimeImmutable,
      *     parentSpanId: string|null,
      *     attempt: int,
-     *     attemptOf: string|null
+     *     attemptOf: string|null,
+     *     metadata: array{patched?: int}
      * }
      */
     public function executeNode(Graph $graph, string $executionId, string $nodeName, StateContract $state, ?string $parentSpanId = null): array
@@ -888,6 +889,7 @@ class ExecutionCoordinator
             'parentSpanId' => $effectiveParentSpanId,
             'attempt' => $attempt['attempt'] ?? 1,
             'attemptOf' => $attempt['attemptOf'] ?? $spanId,
+            'metadata' => $pipeline->completionMetadata(),
         ];
     }
 

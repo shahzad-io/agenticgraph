@@ -204,7 +204,8 @@ class GraphExecutor implements ExecutionLoopDelegate
      *     startedAt: \DateTimeImmutable,
      *     parentSpanId: string|null,
      *     attempt: int,
-     *     attemptOf: string|null
+     *     attemptOf: string|null,
+     *     metadata: array{patched?: int}
      * }
      */
     public function executeNode(Graph $graph, string $executionId, string $nodeName, StateContract $state, ?string $parentSpanId = null): array

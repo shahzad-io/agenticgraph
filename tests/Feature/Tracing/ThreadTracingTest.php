@@ -2,6 +2,7 @@
 
 declare(strict_types=1);
 
+use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Cache;
 use Shahzad\AgenticGraph\Exceptions\ThreadConflictException;
 use Shahzad\AgenticGraph\Execution\ExecutionContextManager;
@@ -11,6 +12,7 @@ use Shahzad\AgenticGraph\Execution\InterruptManager;
 use Shahzad\AgenticGraph\Execution\ParallelExecutionCoordinator;
 use Shahzad\AgenticGraph\Facades\AgenticGraph;
 use Shahzad\AgenticGraph\State\State;
+use Shahzad\AgenticGraph\Testing\Llm;
 use Shahzad\AgenticGraph\Threads\ThreadStore;
 use Shahzad\AgenticGraph\Tracing\Contracts\TracerExporter;
 use Shahzad\AgenticGraph\Tracing\PulseExporter;
@@ -183,4 +185,85 @@ it('never puts a thread value in an attribute, in any capture mode', function (s
 
     $attributes = ttRoot($exporter->sent[0])['attributes'];
     expect(json_encode($attributes))->not->toContain('refund');
+})->with(['none', 'keys', 'diff', 'full', 'error_only']);
+
+/**
+ * @return Collection<int, array<string, mixed>>
+ */
+function ttSpans(ThreadTraceExporter $exporter, string $type): Collection
+{
+    return collect($exporter->sent[0]['spans'])->where('span_type', $type)->values();
+}
+
+it('puts thread.patched on the node span that applied tool patches, and on no other', function () {
+    $exporter = ttExporter();
+    fxGraph('fx-tr-patched', [FxTurnNode::class, FxToolNode::class], FxToolThread::class);
+    FxToolNode::reset();
+    Llm::fake([fxToolCalls('offer'), 'Done.']);
+
+    AgenticGraph::run('fx-tr-patched', new State, thread: 'conv-1');
+
+    $nodes = ttSpans($exporter, 'node')->keyBy('node_name');
+    expect($nodes['n1']['attributes'])->toBe(['thread.patched' => 3]) // set, push, inc
+        ->and($nodes['n0'])->not->toHaveKey('attributes');
+});
+
+it('counts the operations of the accepted patches only, and of the attempt that completed', function () {
+    $exporter = ttExporter();
+    fxGraph('fx-tr-count', [FxToolNode::class], FxToolThread::class);
+    FxToolNode::reset();
+    FxToolNode::$retries = 1;
+    // Attempt 1 patches three operations and fails. Attempt 2 has one accepted patch (1 operation) and one refused.
+    Llm::fake([fxToolCalls('offer'), new RuntimeException('timeout'), fxToolCalls('bump', 'bad_schema'), 'Done.']);
+
+    AgenticGraph::run('fx-tr-count', new State, thread: 'conv-1');
+
+    $completed = ttSpans($exporter, 'node')->where('status', 'success')->values();
+    expect($completed)->toHaveCount(1)->and($completed[0]['attributes'])->toBe(['thread.patched' => 1]);
+});
+
+it('sends no attributes key on the node span of a run without a thread, or of a node that patched nothing', function () {
+    $exporter = ttExporter();
+    fxGraph('fx-tr-plain', [FxToolNode::class], null);
+    FxToolNode::reset();
+    Llm::fake([fxToolCalls('offer'), 'Done.']);
+
+    AgenticGraph::run('fx-tr-plain', new State);
+
+    expect(ttSpans($exporter, 'node')[0])->not->toHaveKey('attributes');
+});
+
+it('maps ThreadPatchRejected to a child span of the tool span, with names and no value', function (string $tool, string $reason, ?string $field) {
+    config(['agenticgraph.threads.max_bytes' => 200, 'concurrency.default' => 'sync']);
+    $exporter = ttExporter('keys');
+    fxGraph('fx-tr-rejected', [FxToolNode::class], FxToolThread::class);
+    FxToolNode::reset();
+    Llm::fake([fxToolCalls($tool), 'Done.']);
+
+    AgenticGraph::run('fx-tr-rejected', new State, thread: 'conv-1');
+
+    $toolSpan = ttSpans($exporter, 'tool')[0];
+    $rejected = collect($exporter->sent[0]['spans'])->firstWhere('node_name', 'thread.patch_rejected');
+    expect($rejected['span_type'])->toBe('custom')
+        ->and($rejected['parent_id'])->toBe($toolSpan['id'])
+        ->and($rejected['status'])->toBe('failed')
+        ->and($rejected['status_code'])->toBe('ERROR')
+        ->and($rejected['attributes'])->toBe(['thread.id' => 'conv-1', 'thread.patch.tool' => $tool, 'thread.patch.reason' => $reason] + ($field === null ? [] : ['thread.patch.field' => $field]))
+        ->and($toolSpan['status'])->toBe('failed')
+        ->and(json_encode($exporter->sent))->not->toContain('nonsense');
+})->with([
+    'a rule fails' => ['bad_schema', 'schema', 'goal'],
+    'a concurrent tool' => ['concurrent_bump', 'concurrent_tool', null],
+]);
+
+it('sends no thread value from a tool patch in an attribute, in any capture mode', function (string $mode) {
+    $exporter = ttExporter($mode);
+    fxGraph('fx-tr-values', [FxToolNode::class], FxToolThread::class);
+    FxToolNode::reset();
+    Llm::fake([fxToolCalls('offer'), 'Done.']);
+
+    AgenticGraph::run('fx-tr-values', new State, thread: 'conv-1');
+
+    $attributes = collect($exporter->sent[0]['spans'])->pluck('attributes')->filter()->all();
+    expect(json_encode($attributes))->not->toContain('team_offer')->and(json_encode($attributes))->toContain('thread.patched');
 })->with(['none', 'keys', 'diff', 'full', 'error_only']);

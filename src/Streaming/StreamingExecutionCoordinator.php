@@ -525,7 +525,7 @@ class StreamingExecutionCoordinator implements StreamingExecutorInterface
                         $inputState,
                         $state,
                         microtime(true) - $attemptStart,
-                        ['node_type' => $node::class, 'attempt' => $attempt['attempt'] ?? 1, 'attempt_of' => $spanId],
+                        ['node_type' => $node::class, 'attempt' => $attempt['attempt'] ?? 1, 'attempt_of' => $spanId, ...$pipeline->completionMetadata()],
                         $attempt['spanId'] ?? $spanId,
                         TraceTime::fromMicrotime($attemptStart),
                         $parentSpanId
