@@ -1,0 +1,481 @@
+{
+    "finalState": {
+        "terminal": [
+            "explode"
+        ],
+        "reply": "Sorry, I could not look that up.",
+        "llm": {
+            "text": "Sorry, I could not look that up.",
+            "structured": null,
+            "tool_calls": [
+                {
+                    "id": "c0",
+                    "name": "explode",
+                    "arguments": {
+                        "q": "A1"
+                    },
+                    "result_id": null,
+                    "reasoning_id": null,
+                    "reasoning_summary": null
+                }
+            ],
+            "tool_results": [
+                {
+                    "tool_call_id": "c0",
+                    "tool_name": "explode",
+                    "arguments": {
+                        "q": "A1"
+                    },
+                    "result": "Tool execution error: db down. This error occurred during tool execution, not due to invalid parameters.",
+                    "error": "Tool execution error: db down. This error occurred during tool execution, not due to invalid parameters.",
+                    "call_id": null
+                }
+            ],
+            "usage": {
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "thought_tokens": null,
+                "cache_read_tokens": null,
+                "cache_write_tokens": null
+            },
+            "finish_reason": "stop",
+            "cached": false,
+            "warnings": [],
+            "attempts": 1,
+            "steps": [
+                {
+                    "text": "",
+                    "tool_calls": [
+                        {
+                            "id": "c0",
+                            "name": "explode",
+                            "arguments": {
+                                "q": "A1"
+                            },
+                            "result_id": null,
+                            "reasoning_id": null,
+                            "reasoning_summary": null
+                        }
+                    ],
+                    "tool_results": [
+                        {
+                            "tool_call_id": "c0",
+                            "tool_name": "explode",
+                            "arguments": {
+                                "q": "A1"
+                            },
+                            "result": "Tool execution error: db down. This error occurred during tool execution, not due to invalid parameters.",
+                            "error": "Tool execution error: db down. This error occurred during tool execution, not due to invalid parameters.",
+                            "call_id": null
+                        }
+                    ],
+                    "usage": {
+                        "prompt_tokens": 0,
+                        "completion_tokens": 0,
+                        "thought_tokens": null,
+                        "cache_read_tokens": null,
+                        "cache_write_tokens": null
+                    },
+                    "finish_reason": "tool-calls",
+                    "provider_content": []
+                },
+                {
+                    "text": "Sorry, I could not look that up.",
+                    "tool_calls": [],
+                    "tool_results": [],
+                    "usage": {
+                        "prompt_tokens": 0,
+                        "completion_tokens": 0,
+                        "thought_tokens": null,
+                        "cache_read_tokens": null,
+                        "cache_write_tokens": null
+                    },
+                    "finish_reason": "stop",
+                    "provider_content": []
+                }
+            ],
+            "sources": [],
+            "terminal_tool": null,
+            "terminal_data": [],
+            "provider": "openai",
+            "model": "gpt-4o-mini"
+        },
+        "terminal_data": [],
+        "sent": 1
+    },
+    "error": null,
+    "tables": {
+        "agenticgraph_checkpoints": [
+            {
+                "id": "<uuid>",
+                "graph_name": "ntools-terminal-failed",
+                "execution_id": "<execution>",
+                "current_node": "agent",
+                "state": {
+                    "__agenticgraph_state": {
+                        "data": {
+                            "terminal": [
+                                "explode"
+                            ],
+                            "reply": "Sorry, I could not look that up.",
+                            "llm": {
+                                "text": "Sorry, I could not look that up.",
+                                "structured": null,
+                                "tool_calls": [
+                                    {
+                                        "id": "c0",
+                                        "name": "explode",
+                                        "arguments": {
+                                            "q": "A1"
+                                        },
+                                        "result_id": null,
+                                        "reasoning_id": null,
+                                        "reasoning_summary": null
+                                    }
+                                ],
+                                "tool_results": [
+                                    {
+                                        "tool_call_id": "c0",
+                                        "tool_name": "explode",
+                                        "arguments": {
+                                            "q": "A1"
+                                        },
+                                        "result": "Tool execution error: db down. This error occurred during tool execution, not due to invalid parameters.",
+                                        "error": "Tool execution error: db down. This error occurred during tool execution, not due to invalid parameters.",
+                                        "call_id": null
+                                    }
+                                ],
+                                "usage": {
+                                    "prompt_tokens": 0,
+                                    "completion_tokens": 0,
+                                    "thought_tokens": null,
+                                    "cache_read_tokens": null,
+                                    "cache_write_tokens": null
+                                },
+                                "finish_reason": "stop",
+                                "cached": false,
+                                "warnings": [],
+                                "attempts": 1,
+                                "steps": [
+                                    {
+                                        "text": "",
+                                        "tool_calls": [
+                                            {
+                                                "id": "c0",
+                                                "name": "explode",
+                                                "arguments": {
+                                                    "q": "A1"
+                                                },
+                                                "result_id": null,
+                                                "reasoning_id": null,
+                                                "reasoning_summary": null
+                                            }
+                                        ],
+                                        "tool_results": [
+                                            {
+                                                "tool_call_id": "c0",
+                                                "tool_name": "explode",
+                                                "arguments": {
+                                                    "q": "A1"
+                                                },
+                                                "result": "Tool execution error: db down. This error occurred during tool execution, not due to invalid parameters.",
+                                                "error": "Tool execution error: db down. This error occurred during tool execution, not due to invalid parameters.",
+                                                "call_id": null
+                                            }
+                                        ],
+                                        "usage": {
+                                            "prompt_tokens": 0,
+                                            "completion_tokens": 0,
+                                            "thought_tokens": null,
+                                            "cache_read_tokens": null,
+                                            "cache_write_tokens": null
+                                        },
+                                        "finish_reason": "tool-calls",
+                                        "provider_content": []
+                                    },
+                                    {
+                                        "text": "Sorry, I could not look that up.",
+                                        "tool_calls": [],
+                                        "tool_results": [],
+                                        "usage": {
+                                            "prompt_tokens": 0,
+                                            "completion_tokens": 0,
+                                            "thought_tokens": null,
+                                            "cache_read_tokens": null,
+                                            "cache_write_tokens": null
+                                        },
+                                        "finish_reason": "stop",
+                                        "provider_content": []
+                                    }
+                                ],
+                                "sources": [],
+                                "terminal_tool": null,
+                                "terminal_data": [],
+                                "provider": "openai",
+                                "model": "gpt-4o-mini"
+                            },
+                            "terminal_data": []
+                        },
+                        "metadata": []
+                    }
+                },
+                "metadata": {
+                    "loop": {
+                        "global_iterations": 1,
+                        "path_stack": [
+                            "agent"
+                        ],
+                        "node_visit_counts": {
+                            "agent": 1
+                        },
+                        "cycle_completion_counts": [],
+                        "node_index_map": {
+                            "agent": [
+                                0
+                            ]
+                        },
+                        "start_time": "<time>"
+                    },
+                    "checkpoint_sequence": 1
+                },
+                "created_at": "<time>"
+            }
+        ],
+        "agenticgraph_executions": [
+            {
+                "id": "<execution>",
+                "graph_name": "ntools-terminal-failed",
+                "status": "completed",
+                "stream_id": null,
+                "initial_state": {
+                    "__agenticgraph_state": {
+                        "data": {
+                            "terminal": [
+                                "explode"
+                            ]
+                        },
+                        "metadata": []
+                    }
+                },
+                "final_state": {
+                    "__agenticgraph_state": {
+                        "data": {
+                            "terminal": [
+                                "explode"
+                            ],
+                            "reply": "Sorry, I could not look that up.",
+                            "llm": {
+                                "text": "Sorry, I could not look that up.",
+                                "structured": null,
+                                "tool_calls": [
+                                    {
+                                        "id": "c0",
+                                        "name": "explode",
+                                        "arguments": {
+                                            "q": "A1"
+                                        },
+                                        "result_id": null,
+                                        "reasoning_id": null,
+                                        "reasoning_summary": null
+                                    }
+                                ],
+                                "tool_results": [
+                                    {
+                                        "tool_call_id": "c0",
+                                        "tool_name": "explode",
+                                        "arguments": {
+                                            "q": "A1"
+                                        },
+                                        "result": "Tool execution error: db down. This error occurred during tool execution, not due to invalid parameters.",
+                                        "error": "Tool execution error: db down. This error occurred during tool execution, not due to invalid parameters.",
+                                        "call_id": null
+                                    }
+                                ],
+                                "usage": {
+                                    "prompt_tokens": 0,
+                                    "completion_tokens": 0,
+                                    "thought_tokens": null,
+                                    "cache_read_tokens": null,
+                                    "cache_write_tokens": null
+                                },
+                                "finish_reason": "stop",
+                                "cached": false,
+                                "warnings": [],
+                                "attempts": 1,
+                                "steps": [
+                                    {
+                                        "text": "",
+                                        "tool_calls": [
+                                            {
+                                                "id": "c0",
+                                                "name": "explode",
+                                                "arguments": {
+                                                    "q": "A1"
+                                                },
+                                                "result_id": null,
+                                                "reasoning_id": null,
+                                                "reasoning_summary": null
+                                            }
+                                        ],
+                                        "tool_results": [
+                                            {
+                                                "tool_call_id": "c0",
+                                                "tool_name": "explode",
+                                                "arguments": {
+                                                    "q": "A1"
+                                                },
+                                                "result": "Tool execution error: db down. This error occurred during tool execution, not due to invalid parameters.",
+                                                "error": "Tool execution error: db down. This error occurred during tool execution, not due to invalid parameters.",
+                                                "call_id": null
+                                            }
+                                        ],
+                                        "usage": {
+                                            "prompt_tokens": 0,
+                                            "completion_tokens": 0,
+                                            "thought_tokens": null,
+                                            "cache_read_tokens": null,
+                                            "cache_write_tokens": null
+                                        },
+                                        "finish_reason": "tool-calls",
+                                        "provider_content": []
+                                    },
+                                    {
+                                        "text": "Sorry, I could not look that up.",
+                                        "tool_calls": [],
+                                        "tool_results": [],
+                                        "usage": {
+                                            "prompt_tokens": 0,
+                                            "completion_tokens": 0,
+                                            "thought_tokens": null,
+                                            "cache_read_tokens": null,
+                                            "cache_write_tokens": null
+                                        },
+                                        "finish_reason": "stop",
+                                        "provider_content": []
+                                    }
+                                ],
+                                "sources": [],
+                                "terminal_tool": null,
+                                "terminal_data": [],
+                                "provider": "openai",
+                                "model": "gpt-4o-mini"
+                            },
+                            "terminal_data": []
+                        },
+                        "metadata": []
+                    }
+                },
+                "checkpoint_node_count": 1,
+                "execution_options": {
+                    "mode": "sync",
+                    "streaming": "none",
+                    "interrupts": true,
+                    "estimated_duration_seconds": null,
+                    "node_filter": null,
+                    "event_type_filter": null
+                },
+                "duration": "<time>",
+                "error": null,
+                "started_at": "<time>",
+                "interrupted_at": null,
+                "completed_at": "<time>",
+                "created_at": "<time>",
+                "updated_at": "<time>",
+                "end_pending_at": null,
+                "end_claim": null,
+                "end_pending": null
+            }
+        ]
+    },
+    "events": [
+        {
+            "event": "GraphExecutionStarted",
+            "executionId": "<execution>",
+            "graphName": "ntools-terminal-failed",
+            "spanId": "<span>"
+        },
+        {
+            "event": "NodeExecutionStarted",
+            "executionId": "<execution>",
+            "nodeName": "agent",
+            "spanId": null,
+            "parentSpanId": null
+        },
+        {
+            "event": "ToolCallCaptured",
+            "errorMessage": "Tool execution error: db down. This error occurred during tool execution, not due to invalid parameters.",
+            "executionId": "<execution>",
+            "spanId": "<span>",
+            "toolName": "explode",
+            "toolCallId": null,
+            "toolType": "prism",
+            "inputSize": 10,
+            "outputSize": 104,
+            "durationMs": "<time>",
+            "toolProvider": null,
+            "toolRequestId": null,
+            "status": "failed",
+            "errorType": "tool_error",
+            "toolSpanId": "<span>",
+            "spanAlreadyExported": true
+        },
+        {
+            "event": "TokensUsed",
+            "node": "Ntools Agent",
+            "promptTokens": 0,
+            "completionTokens": 0,
+            "totalTokens": 0,
+            "executionId": "<execution>",
+            "parentSpanId": "<span>",
+            "spanId": "<span>",
+            "callType": "tools",
+            "model": "openai:gpt-4o-mini",
+            "durationMs": "<time>",
+            "prompt": null,
+            "response": null,
+            "cached": false,
+            "cacheKey": null,
+            "streamed": false,
+            "thoughtTokens": null,
+            "cacheReadTokens": null,
+            "cacheWriteTokens": null,
+            "contextCount": null,
+            "contextIds": null,
+            "promptFile": null,
+            "endReason": null,
+            "terminalTool": null
+        },
+        {
+            "event": "NodeExecutionTimed",
+            "node": "Ntools Agent",
+            "duration": "<time>"
+        },
+        {
+            "event": "CheckpointCreated",
+            "executionId": "<execution>",
+            "checkpointId": "<uuid>",
+            "nodeName": "agent"
+        },
+        {
+            "event": "NodeExecutionCompleted",
+            "executionId": "<execution>",
+            "nodeName": "agent",
+            "duration": "<time>",
+            "metadata": {
+                "node_type": "NtoolsAgentNode",
+                "attempt": 1,
+                "attempt_of": null
+            },
+            "spanId": null,
+            "parentSpanId": null
+        },
+        {
+            "event": "GraphExecutionCompleted",
+            "executionId": "<execution>",
+            "graphName": "ntools-terminal-failed",
+            "duration": "<time>",
+            "statistics": [],
+            "spanId": "<span>"
+        }
+    ]
+}
