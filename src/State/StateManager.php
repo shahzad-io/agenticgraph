@@ -9,6 +9,7 @@ use Illuminate\Database\DatabaseManager;
 use Psr\Log\LoggerInterface;
 use Shahzad\AgenticGraph\Contracts\StateContract;
 use Shahzad\AgenticGraph\Contracts\StorageInterface;
+use Shahzad\AgenticGraph\Threads\ThreadValidator;
 
 /**
  * Service class for managing state operations.
@@ -140,6 +141,42 @@ class StateManager
     }
 
     /**
+     * The merge of parallel branch results at a join. Each branch returns its whole state, so mergeAll() lets a later
+     * branch's copy of a key undo an earlier branch's write: that is the 0.5 rule, and it stays for every key. A thread
+     * run is the one exception, because its `thread` key is a map of independent fields. A branch that did not write a
+     * field still carries the old value of it, and that must not undo the write of another branch. So `thread` is merged
+     * field by field: each field a branch changed, against the state before the fan-out, goes in; the last branch wins a
+     * field that two branches changed.
+     *
+     * @param  array<int, StateContract>  $results
+     */
+    public function mergeBranches(StateContract $base, array $results): StateContract
+    {
+        $merged = $this->mergeAll($results);
+        $before = $base->get('thread');
+        if (! $base->has('_thread') || ! is_array($before)) {
+            return $merged;
+        }
+
+        $thread = $before;
+        foreach ($results as $result) {
+            $branch = $result->get('thread');
+            if (! is_array($branch)) {
+                continue;
+            }
+            foreach (ThreadValidator::changedFields($before, $branch) as $field) {
+                if (array_key_exists($field, $branch)) {
+                    $thread[$field] = $branch[$field];
+                } else {
+                    unset($thread[$field]);
+                }
+            }
+        }
+
+        return $merged->set('thread', $thread);
+    }
+
+    /**
      * Detect keys written by multiple parallel branches with divergent values.
      *
      * Compares each branch's changes relative to the pre-fan-out state so unchanged
@@ -169,6 +206,14 @@ class StateManager
             }
 
             foreach ($diff['modified'] as $key => $change) {
+                // The fields of a thread are written one by one: two branches that write different fields do not collide.
+                if ($key === 'thread' && $baseState->has('_thread') && is_array($change['from']) && is_array($change['to'])) {
+                    foreach (ThreadValidator::changedFields($change['from'], $change['to']) as $field) {
+                        $writesByKey["thread.{$field}"][$branchName] = $change['to'][$field] ?? null;
+                    }
+
+                    continue;
+                }
                 $writesByKey[$key][$branchName] = $change['to'];
             }
         }

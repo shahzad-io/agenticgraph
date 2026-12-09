@@ -454,6 +454,7 @@ class ExecutionCoordinator
         ExecutionOptions $options = new ExecutionOptions(ExecutionMode::ASYNC, StreamingMode::NONE)
     ): string {
         $state->validate();
+        ThreadSession::assertStartable($graph, $state, $options->thread); // the thread itself is read when the job starts
 
         $executionId = ExecutionId::generate();
         $scope = $this->contextManager->enter($executionId, $graph->name, $options, null, $graph);

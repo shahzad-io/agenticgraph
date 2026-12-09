@@ -44,22 +44,23 @@ final class ThreadSession
     ) {}
 
     /**
-     * Starts a run: checks the thread id against the graph, reads the thread (the write connection, a late replica
-     * would cause a false conflict) and returns the state with `thread` and `_thread` set. A graph without a schema and
-     * a run without a thread id gives the state back as it is.
+     * Checks what a run needs before it may start, and reads nothing. A queued run calls it when it is dispatched, so a
+     * request that can never run is refused before a row is written or a job is sent; open() calls it again when the run
+     * starts. Returns the schema class, or null for a graph without a thread and a run without an id.
+     *
+     * @return class-string<ThreadSchema>|null
      *
      * @throws InvalidArgumentException a bad id, or a state that has the reserved keys
      * @throws LogicException a thread graph without an id, or an id for a graph without a schema
-     * @throws ThreadSchemaException the stored thread does not fit the schema
      */
-    public static function open(Graph $graph, StateContract $state, ?string $threadId): StateContract
+    public static function assertStartable(Graph $graph, StateContract $state, ?string $threadId): ?string
     {
         if ($threadId !== null) {
             self::checkId($threadId);
         }
         $schema = $graph->threadSchema;
         if ($schema === null && $threadId === null) {
-            return $state;
+            return null;
         }
         if ($schema === null) {
             throw new LogicException("A thread id was given, but graph '{$graph->name}' has no thread schema. Call GraphBuilder::thread() or leave the id out.");
@@ -71,6 +72,25 @@ final class ThreadSession
             if ($state->has($key)) {
                 throw new InvalidArgumentException("The state key '{$key}' is reserved for the thread of graph '{$graph->name}'. The core sets it.");
             }
+        }
+
+        return $schema;
+    }
+
+    /**
+     * Starts a run: checks the thread id against the graph, reads the thread (the write connection, a late replica
+     * would cause a false conflict) and returns the state with `thread` and `_thread` set. A graph without a schema and
+     * a run without a thread id gives the state back as it is.
+     *
+     * @throws InvalidArgumentException a bad id, or a state that has the reserved keys
+     * @throws LogicException a thread graph without an id, or an id for a graph without a schema
+     * @throws ThreadSchemaException the stored thread does not fit the schema
+     */
+    public static function open(Graph $graph, StateContract $state, ?string $threadId): StateContract
+    {
+        $schema = self::assertStartable($graph, $state, $threadId);
+        if ($schema === null || $threadId === null) {
+            return $state;
         }
 
         $snapshot = app(ThreadStore::class)->get($threadId);
@@ -156,6 +176,52 @@ final class ThreadSession
             changedFields: $changed,
             occurredAt: new \DateTimeImmutable,
         );
+    }
+
+    /**
+     * The thread attributes of the root span of a run that ended, from the state it ended with. Empty for a run with no
+     * thread. Names, versions and sizes only: a thread value never goes in an attribute. The outcome is read from the
+     * state, as commit() decides it, so the trace needs no state of its own across events:
+     *
+     *   saved      the run completed and the thread differs from the one it loaded (commit() wrote it)
+     *   unchanged  the run completed and the thread is as it was loaded
+     *   conflict   the run failed with a ThreadConflictException
+     *   not_saved  the run failed for another reason
+     *
+     * @return array<string, string|int>
+     */
+    public static function traceAttributes(StateContract $final, ?\Throwable $failure = null): array
+    {
+        $meta = $final->get('_thread');
+        if (! is_array($meta) || ! is_string($meta['id'] ?? null) || ! is_int($meta['version'] ?? null)) {
+            return [];
+        }
+        $attributes = ['thread.id' => $meta['id'], 'thread.version' => $meta['version']];
+        if ($failure !== null) {
+            return $attributes + ['thread.outcome' => $failure instanceof ThreadConflictException ? 'conflict' : 'not_saved'];
+        }
+
+        try {
+            $thread = $final->get('thread');
+            $schema = $meta['schema'] ?? null;
+            if (! is_array($thread) || ! is_array($meta['loaded'] ?? null) || ! is_string($schema) || ! is_subclass_of($schema, ThreadSchema::class)) {
+                return $attributes;
+            }
+            $thread = ThreadValidator::validate($schema, $meta['id'], $thread);
+            $changed = ThreadValidator::changedFields($meta['loaded'], $thread);
+            if ($changed === []) {
+                return $attributes + ['thread.outcome' => 'unchanged'];
+            }
+
+            return $attributes + [
+                'thread.outcome' => 'saved',
+                'thread.saved_version' => $meta['version'] + 1,
+                'thread.bytes' => strlen(ThreadValidator::encode($meta['id'], $thread)),
+                'thread.changed' => implode(',', $changed),
+            ];
+        } catch (\Throwable) {
+            return $attributes; // A trace must never break a run: the id and the version are all it knows.
+        }
     }
 
     /**

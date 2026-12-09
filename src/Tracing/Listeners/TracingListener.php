@@ -6,6 +6,7 @@ namespace Shahzad\AgenticGraph\Tracing\Listeners;
 
 use Illuminate\Contracts\Container\BindingResolutionException;
 use Illuminate\Support\Facades\Log;
+use Shahzad\AgenticGraph\Contracts\StateContract;
 use Shahzad\AgenticGraph\Events\GraphExecutionCompleted;
 use Shahzad\AgenticGraph\Events\GraphExecutionFailed;
 use Shahzad\AgenticGraph\Events\GraphExecutionStarted;
@@ -18,6 +19,7 @@ use Shahzad\AgenticGraph\Events\RouteDecided;
 use Shahzad\AgenticGraph\Events\TokensUsed;
 use Shahzad\AgenticGraph\Events\ToolCallCaptured;
 use Shahzad\AgenticGraph\Execution\ExecutionContext;
+use Shahzad\AgenticGraph\Threads\ThreadSession;
 use Shahzad\AgenticGraph\Tracing\Annotations;
 use Shahzad\AgenticGraph\Tracing\CaptureDepth;
 use Shahzad\AgenticGraph\Tracing\Contracts\TracerExporter;
@@ -116,6 +118,7 @@ class TracingListener
             'started_at' => TraceTime::format($startedAt),
             'ended_at' => TraceTime::format($endedAt),
             'duration_ms' => $durationMs,
+            ...$this->threadAttributes($event->finalState),
         ]);
 
         // Capture final state based on configuration
@@ -167,6 +170,7 @@ class TracingListener
             'ended_at' => TraceTime::format($resolvedEndedAt),
             'duration_ms' => $durationMs,
             'error' => CaptureDepth::error(get_class($event->exception), $event->exception->getMessage()),
+            ...$this->threadAttributes($event->state, $event->exception),
         ]);
 
         // The state at the failure, for full and error_only
@@ -184,6 +188,19 @@ class TracingListener
             $finalState,
             $resolvedEndedAt
         );
+    }
+
+    /**
+     * The `attributes` key of the root span of a run with a thread: id, versions, outcome, size and field names. The key is
+     * absent for a run without a thread, so that span is the one 0.5 sent. A thread value is never an attribute.
+     *
+     * @return array{attributes?: array<string, string|int>}
+     */
+    private function threadAttributes(StateContract $state, ?\Throwable $failure = null): array
+    {
+        $attributes = ThreadSession::traceAttributes($state, $failure);
+
+        return $attributes === [] ? [] : ['attributes' => $attributes];
     }
 
     /**

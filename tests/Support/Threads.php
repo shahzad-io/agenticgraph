@@ -1,6 +1,7 @@
 <?php
 
 use Illuminate\Support\Facades\DB;
+use Shahzad\AgenticGraph\Contracts\RouterInterface;
 use Shahzad\AgenticGraph\Contracts\StateContract;
 use Shahzad\AgenticGraph\Execution\ExecutionContext;
 use Shahzad\AgenticGraph\Facades\AgenticGraph;
@@ -184,6 +185,79 @@ class FxDropThreadNode extends AbstractNode
     {
         return 0;
     }
+}
+
+/** A parallel branch that writes one thread field: goal (input key branch_goal, default refund). */
+class FxGoalBranch extends AbstractNode
+{
+    public function execute(StateContract $state): StateContract
+    {
+        return $state->set('thread.goal', $state->get('branch_goal', 'refund'));
+    }
+}
+
+/** A parallel branch that writes one thread field: stall. */
+class FxStallBranch extends AbstractNode
+{
+    public function execute(StateContract $state): StateContract
+    {
+        return $state->set('thread.stall', 2);
+    }
+}
+
+/** A parallel branch that writes another goal than FxGoalBranch does. */
+class FxOtherGoalBranch extends AbstractNode
+{
+    public function execute(StateContract $state): StateContract
+    {
+        return $state->set('thread.goal', 'login');
+    }
+}
+
+class FxFanOutRouter implements RouterInterface
+{
+    public function route(StateContract $state): string|array
+    {
+        return ['b1', 'b2'];
+    }
+
+    public function getAvailableRoutes(): array
+    {
+        return ['b1', 'b2'];
+    }
+
+    public function getDefaultRoute(): ?string
+    {
+        return null;
+    }
+
+    public function validateRoute(string $route): bool
+    {
+        return in_array($route, ['b1', 'b2'], true);
+    }
+}
+
+/**
+ * start -> (b1, b2 in parallel) -> join, a thread graph. The join node reads the thread after the merge.
+ *
+ * @param  class-string  $b1
+ * @param  class-string  $b2
+ */
+function fxFanOutGraph(string $name, string $b1, string $b2): void
+{
+    AgenticGraph::register($name, GraphBuilder::create($name)
+        ->thread(FxChatThread::class)
+        ->addNode('start', FxHookNode::class)
+        ->addNode('b1', $b1)
+        ->addNode('b2', $b2)
+        ->addNode('join', FxTurnNode::class)
+        ->addConditionalEdge('start', new FxFanOutRouter)
+        ->addJoin(['b1', 'b2'], 'join')
+        ->addEdge('b1', 'join')
+        ->addEdge('b2', 'join')
+        ->setEntryPoint('start')
+        ->addExitPoint('join')
+        ->build());
 }
 
 /**

@@ -36,6 +36,7 @@ use Shahzad\AgenticGraph\State\State;
 use Shahzad\AgenticGraph\State\StateManager;
 use Shahzad\AgenticGraph\Streaming\Contracts\StreamSinkInterface;
 use Shahzad\AgenticGraph\Streaming\Contracts\StreamStoreInterface;
+use Shahzad\AgenticGraph\Threads\ThreadSession;
 use Shahzad\AgenticGraph\Tracing\Contracts\TracerExporter;
 use Shahzad\AgenticGraph\Tracing\TraceContext;
 use Shahzad\AgenticGraph\Tracing\TraceTime;
@@ -85,6 +86,7 @@ class StreamingExecutionCoordinator implements StreamingExecutorInterface
     public function execute(Graph $graph, StateContract $state, StreamOptions $options, string $executionId, ?ExecutionOptions $executionOptions = null): StreamHandle
     {
         $state->validate();
+        $state = ThreadSession::open($graph, $state, $executionOptions?->thread); // before queued() writes the state
         if ($this->container->bound(TraceContext::class)) {
             $traceContext = $this->container->make(TraceContext::class);
             $scope = $this->contextManager->enterWithTrace(
@@ -582,7 +584,11 @@ class StreamingExecutionCoordinator implements StreamingExecutorInterface
             $duration = microtime(true) - $start;
             $completionError = null;
             if (! $interrupted) {
-                if (! ExecutionRepository::withEndMarker($executionId, $this->endReplay($session, $options, $traceContext), fn () => $this->repo->completed($executionId, State::toStoragePayload($state), $duration))) {
+                // A graph with a thread saves it in the transaction of the run end: a conflict throws from here, and the catch
+                // below ends the run as failed.
+                $thread = ThreadSession::forEnd($graph, $state, $executionId);
+                $commit = $thread === null ? null : $thread->commit(...);
+                if (! ExecutionRepository::withEndMarker($executionId, $this->endReplay($session, $options, $traceContext), fn () => $this->repo->completed($executionId, State::toStoragePayload($state), $duration, $commit))) {
                     // Ended elsewhere (for example expired): its terminal is already written.
                     throw new ExecutionEndedException($executionId);
                 }
@@ -614,6 +620,7 @@ class StreamingExecutionCoordinator implements StreamingExecutorInterface
                 $this->confirmEndFrames($sink, $session);
 
                 // After the terminal: a slow listener (for example a trace export) must not delay the client's end event.
+                $thread?->announce($this->events);
                 $listenerError = RunEndEvent::fire(new GraphExecutionCompleted($executionId, $graph->name, $state, $completedAt, $duration, [], $traceContext->getRootSpanId()), $this->events);
                 if ($frameError !== null && $listenerError !== null) {
                     RunEndEvent::report($listenerError);

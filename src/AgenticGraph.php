@@ -115,17 +115,22 @@ class AgenticGraph
         ));
     }
 
-    public function dispatch(string $name, StateContract $state): ExecutionHandle
+    /**
+     * @param  string|null  $thread  as for run(). The id and the graph are checked now; the thread is read when the job starts.
+     */
+    public function dispatch(string $name, StateContract $state, ?string $thread = null): ExecutionHandle
     {
         return $this->execute($name, $state, new ExecutionOptions(
             mode: ExecutionMode::ASYNC,
             streaming: StreamingMode::NONE,
+            thread: $thread,
         ));
     }
 
     /**
      * @param  list<string>|null  $nodes
      * @param  list<string>|null  $events
+     * @param  string|null  $thread  as for run(). With $inline false the thread is read when the job starts.
      */
     public function stream(
         string $name,
@@ -133,10 +138,12 @@ class AgenticGraph
         ?array $nodes = null,
         ?array $events = null,
         bool $inline = false,
+        ?string $thread = null,
     ): ExecutionHandle {
         $options = new ExecutionOptions(
             mode: $inline ? ExecutionMode::SYNC : ExecutionMode::ASYNC,
             streaming: $inline ? StreamingMode::ITERATOR : StreamingMode::SSE,
+            thread: $thread,
         );
 
         if ($nodes !== null) {
@@ -152,6 +159,7 @@ class AgenticGraph
     /**
      * @param  list<string>|null  $nodes
      * @param  list<string>|null  $events
+     * @param  string|null  $thread  as for run(). With $async true the thread is read when the job starts.
      */
     public function broadcast(
         string $name,
@@ -159,10 +167,12 @@ class AgenticGraph
         ?array $nodes = null,
         ?array $events = null,
         bool $async = true,
+        ?string $thread = null,
     ): ExecutionHandle {
         $options = new ExecutionOptions(
             mode: $async ? ExecutionMode::ASYNC : ExecutionMode::SYNC,
             streaming: StreamingMode::BROADCAST,
+            thread: $thread,
         );
 
         if ($nodes !== null) {

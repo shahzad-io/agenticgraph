@@ -156,7 +156,7 @@ final class ParallelExecutionCoordinator implements ParallelExecutorInterface
             $results[] = $resultState;
         }
         $this->stateManager->warnParallelMergeCollisions($this->logger, $state, $parallelNodes, $results);
-        $merged = $this->stateManager->mergeAll($results);
+        $merged = $this->stateManager->mergeBranches($state, $results);
         $this->checkpoint($graph, $executionId, $sourceNode, $merged, $streamContext);
         $next = $this->routingEngine->determinePostParallelNext($graph, $parallelNodes, $merged);
         $fallback = $next ?? ($graph->exitPoints[0] ?? $sourceNode);
@@ -326,7 +326,7 @@ final class ParallelExecutionCoordinator implements ParallelExecutorInterface
         $inputData = $stored[self::BATCH_INPUT] ?? null;
         $baseState = is_array($inputData) ? State::fromArray($inputData) : new State;
         $this->stateManager->warnParallelMergeCollisions($this->logger, $baseState, $targets, $results);
-        $merged = $this->stateManager->mergeAll($results);
+        $merged = $this->stateManager->mergeBranches($baseState, $results);
         $this->checkpoint($graph, $executionId, $sourceNode, $merged, null);
         $next = $this->joinInSegment($graph, $executionId, $targets, $merged, $rootSpanId);
 
