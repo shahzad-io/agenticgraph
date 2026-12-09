@@ -89,5 +89,8 @@ class TestCase extends Orchestra
         ]);
         $app['db']->purge('testing');
         $app['db']->connection('testing')->getSchemaBuilder()->dropAllTables();
+        // A test app that ends keeps its connections open until garbage collection, and the suite then runs out of
+        // server connections (PostgreSQL allows 100 by default).
+        $this->beforeApplicationDestroyed(fn () => $app['db']->disconnect('testing'));
     }
 }

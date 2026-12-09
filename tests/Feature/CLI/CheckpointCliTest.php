@@ -7,6 +7,7 @@ use Shahzad\AgenticGraph\State\State;
 use Shahzad\AgenticGraph\Storage\DatabaseStorage;
 
 it('lists checkpoints via CLI', function () {
+    executionRow('exec-1', 'exec-2');
     $storage = new DatabaseStorage;
     foreach (range(1, 2) as $i) {
         $c = new Checkpoint;
@@ -23,6 +24,7 @@ it('lists checkpoints via CLI', function () {
 });
 
 it('resumes from checkpoint via CLI', function () {
+    executionRow('exec-resume');
     $storage = new DatabaseStorage;
     $c = new Checkpoint;
     $c->id = (string) Str::uuid();
@@ -37,6 +39,7 @@ it('resumes from checkpoint via CLI', function () {
 });
 
 it('deletes checkpoint via CLI', function () {
+    executionRow('exec-del');
     $storage = new DatabaseStorage;
     $c = new Checkpoint;
     $c->id = (string) Str::uuid();

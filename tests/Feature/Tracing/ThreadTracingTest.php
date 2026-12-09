@@ -286,7 +286,7 @@ it('puts tool.patch on the tool span of an accepted patch: the number of operati
         ->and(json_encode(collect($tools)->pluck('attributes')))->not->toContain('team_offer');
 });
 
-it('puts tool.patch on the tool span of a run with no thread too: the tool returned the operations', function () {
+it('puts no tool.patch on the tool span of a run with no thread: the patch is listed, not applied', function () {
     $exporter = ttExporter('keys');
     fxGraph('fx-tr-toolpatch-none', [FxToolNode::class], null);
     FxToolNode::reset();
@@ -294,7 +294,7 @@ it('puts tool.patch on the tool span of a run with no thread too: the tool retur
 
     AgenticGraph::run('fx-tr-toolpatch-none', new State);
 
-    expect(ttSpans($exporter, 'tool')[0]['attributes']['tool.patch'])->toBe(3);
+    expect(ttSpans($exporter, 'tool')[0]['attributes'])->not->toHaveKey('tool.patch');
 });
 
 it('puts tool.guard on the tool span when the request has a guard: allowed or refused, and the refused span fails', function () {

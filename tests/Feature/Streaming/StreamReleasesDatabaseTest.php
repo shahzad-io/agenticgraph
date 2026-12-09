@@ -80,6 +80,9 @@ it('releases the database connection before the read loop and reconnects for a l
 });
 
 it('keeps an in-memory sqlite connection, which a disconnect would erase', function () {
+    if (DB::getDriverName() !== 'sqlite') {
+        $this->markTestSkipped('The default connection is not an in-memory SQLite database.');
+    }
     DB::connection()->select('select 1');
     $pdo = DB::connection()->getRawPdo();
 

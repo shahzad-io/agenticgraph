@@ -2,6 +2,7 @@
 
 use Illuminate\Support\Facades\Bus;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\File;
 use Shahzad\AgenticGraph\Contracts\InterruptServiceInterface;
 use Shahzad\AgenticGraph\Contracts\NodeInterface;
 use Shahzad\AgenticGraph\Contracts\StateContract;
@@ -19,6 +20,7 @@ use Shahzad\AgenticGraph\Jobs\ExecuteGraphJob;
 use Shahzad\AgenticGraph\Jobs\ResumeExecutionJob;
 use Shahzad\AgenticGraph\Nodes\PrismNode;
 use Shahzad\AgenticGraph\State\State;
+use Shahzad\AgenticGraph\Storage\FileStorage;
 use Shahzad\AgenticGraph\Streaming\StreamContext;
 use Shahzad\AgenticGraph\Streaming\StreamResumption;
 
@@ -117,6 +119,12 @@ it('an InterruptServiceInterface written for 0.3 satisfies the interface and res
 
 // The deleted-run guard does not depend on the app's service passing anything on.
 it('a queued resume through a 0.3 service creates nothing when the row goes after the job check', function () {
+    // Checkpoints in files: on PostgreSQL the row delete cascades to database checkpoints, and the resume would fail on
+    // the missing checkpoint before the guard is reached.
+    config()->set('agenticgraph.storage', 'file');
+    $dir = sys_get_temp_dir().'/ag-contract03-'.bin2hex(random_bytes(6));
+    app()->bind(FileStorage::class, fn () => new FileStorage($dir));
+    $this->beforeApplicationDestroyed(fn () => File::deleteDirectory($dir));
     $job = contract03ResumeJob();
     $id = (string) InterruptRecord::find($job->interruptId)->executionId();
     $custom = contract03InterruptService(app(InterruptServiceInterface::class), new ArrayObject);

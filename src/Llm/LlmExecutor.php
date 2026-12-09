@@ -1349,7 +1349,8 @@ final class LlmExecutor
      * ERROR text) adds none. A concurrent() tool is refused: its handler runs in a child process, so a patch could not
      * come back. In a thread run the scope checks it (ThreadScope::accept()); without a thread it is only listed.
      *
-     * @return int the number of operations of the accepted patch, 0 when the tool returned none
+     * @return int the number of operations that a thread run accepted (the tool.patch attribute), 0 when the tool returned
+     *             none or no thread run is active (the patch is listed and not applied)
      *
      * @throws PatchRefused the patch is refused: the tool call fails and the model sees PatchRefused::MESSAGE
      */
@@ -1377,7 +1378,7 @@ final class LlmExecutor
 
         $this->patches[] = $patch;
 
-        return count($patch->toArray());
+        return $scope === null ? 0 : count($patch->toArray());
     }
 
     /**

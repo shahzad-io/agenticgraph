@@ -64,18 +64,33 @@ $reply = $handle->getFinalState()->get('reply');
 Two runs that overlap on one thread make the second one fail with `ThreadConflictException`. A streamed reply may already be sent by then. Give the job a lock keyed by the thread id, and send each turn through it:
 
 ```php
+use DateTimeInterface;
+use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldQueue;
+use Illuminate\Queue\InteractsWithQueue;
 use Illuminate\Queue\Middleware\WithoutOverlapping;
 use Shahzad\AgenticGraph\Facades\AgenticGraph;
 use Shahzad\AgenticGraph\State\State;
 
 final class ChatTurnJob implements ShouldQueue
 {
+    use InteractsWithQueue; // release(): WithoutOverlapping calls it when the lock is held
+    use Queueable;
+
+    public int $tries = 0; // a released turn does not fail; it waits up to retryUntil()
+
+    public int $maxExceptions = 1; // a turn that throws fails once and does not run again
+
     public function __construct(public string $conversationId, public string $text) {}
 
     public function middleware(): array
     {
-        return [(new WithoutOverlapping($this->conversationId))->releaseAfter(5)->expireAfter(300)];
+        return [(new WithoutOverlapping($this->conversationId))->releaseAfter(2)->expireAfter(300)];
+    }
+
+    public function retryUntil(): DateTimeInterface
+    {
+        return now()->addMinutes(5);
     }
 
     public function handle(): void
@@ -84,6 +99,8 @@ final class ChatTurnJob implements ShouldQueue
     }
 }
 ```
+
+Without `InteractsWithQueue` the job fails with "Call to undefined method release()". Without `$tries = 0` and `retryUntil()` a turn that waits for the lock fails after its tries.
 
 ## Read and write in a node
 

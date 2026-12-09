@@ -194,6 +194,7 @@ it('throws exception when resuming non-interrupt checkpoint', function () {
     $checkpoint->id = 'cp-test-non-interrupt-123';
     $checkpoint->graphName = 'regular-workflow';
     $checkpoint->executionId = 'exec-test-123';
+    executionRow('exec-test-123');
     $checkpoint->state = new State(['data' => 'test']);
     $checkpoint->currentNode = 'step1';
     $checkpoint->metadata = []; // No 'interrupted' flag
@@ -410,6 +411,7 @@ it('throws helpful error when checkpoint is not an interrupt checkpoint', functi
     $checkpoint->id = 'cp-test-non-interrupt-facade';
     $checkpoint->graphName = 'non-interrupt-workflow-facade';
     $checkpoint->executionId = 'exec-test-facade';
+    executionRow('exec-test-facade');
     $checkpoint->state = new State(['data' => 'test']);
     $checkpoint->currentNode = 'step1';
     $checkpoint->metadata = [];

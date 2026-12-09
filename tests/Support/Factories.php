@@ -1,5 +1,6 @@
 <?php
 
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use Shahzad\AgenticGraph\Contracts\StateContract;
 use Shahzad\AgenticGraph\Execution\Checkpoint;
@@ -57,4 +58,15 @@ function createCheckpoint(string $graph = 'g', string $exec = 'e'): Checkpoint
     $c->createdAt = new DateTimeImmutable;
 
     return $c;
+}
+
+/**
+ * The run rows that checkpoints need: agenticgraph_checkpoints.execution_id is a foreign key, which PostgreSQL and
+ * MySQL enforce and SQLite enforces only with PRAGMA foreign_keys. An id that has a row already is skipped.
+ */
+function executionRow(string ...$ids): void
+{
+    foreach ($ids as $id) {
+        DB::table('agenticgraph_executions')->insertOrIgnore(['id' => $id, 'graph_name' => 'test', 'status' => 'running', 'created_at' => now(), 'updated_at' => now()]);
+    }
 }

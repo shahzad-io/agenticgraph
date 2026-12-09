@@ -996,6 +996,13 @@ it('fails a recovery job whose reopened run completed, with tries left', functio
 /** started() throws on its first call, and the row keeps its status. */
 function relBreakStartOnce(): void
 {
+    if (DB::getDriverName() === 'pgsql') {
+        DB::statement("CREATE OR REPLACE FUNCTION rel_no_start() RETURNS trigger AS \$\$ BEGIN RAISE EXCEPTION 'started broke'; END \$\$ LANGUAGE plpgsql");
+        DB::statement("CREATE TRIGGER rel_no_start BEFORE UPDATE ON agenticgraph_executions FOR EACH ROW WHEN (NEW.status = 'running') EXECUTE FUNCTION rel_no_start()");
+        Event::listen(JobExceptionOccurred::class, fn () => DB::statement('DROP TRIGGER IF EXISTS rel_no_start ON agenticgraph_executions'));
+
+        return;
+    }
     DB::statement("CREATE TRIGGER rel_no_start BEFORE UPDATE ON agenticgraph_executions WHEN NEW.status = 'running' BEGIN SELECT RAISE(ABORT, 'started broke'); END");
     Event::listen(JobExceptionOccurred::class, fn () => DB::statement('DROP TRIGGER IF EXISTS rel_no_start'));
 }
