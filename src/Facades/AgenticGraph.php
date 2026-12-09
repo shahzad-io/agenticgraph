@@ -9,6 +9,7 @@ use Illuminate\Support\Facades\Facade;
 /**
  * @method static \Shahzad\AgenticGraph\Graph\GraphRegistry registry()
  * @method static \Shahzad\AgenticGraph\Execution\GraphExecutor executor()
+ * @method static \Shahzad\AgenticGraph\Threads\ThreadStore threads()
  * @method static \Shahzad\AgenticGraph\Graph\GraphBuilder create(string $name)
  * @method static void register(string $name, \Shahzad\AgenticGraph\Graph\Graph $graph)
  * @method static \Shahzad\AgenticGraph\Graph\Graph|null get(string $name)

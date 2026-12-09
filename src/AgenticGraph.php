@@ -23,6 +23,7 @@ use Shahzad\AgenticGraph\Execution\StreamingMode;
 use Shahzad\AgenticGraph\Graph\Graph;
 use Shahzad\AgenticGraph\Graph\GraphBuilder;
 use Shahzad\AgenticGraph\Graph\GraphRegistry;
+use Shahzad\AgenticGraph\Threads\ThreadStore;
 
 class AgenticGraph
 {
@@ -57,6 +58,14 @@ class AgenticGraph
     public function registry(): GraphRegistry
     {
         return app(GraphRegistry::class);
+    }
+
+    /**
+     * Read and delete conversation threads outside a run: get($id) and forget($id).
+     */
+    public function threads(): ThreadStore
+    {
+        return app(ThreadStore::class);
     }
 
     public function executor(): GraphExecutor
