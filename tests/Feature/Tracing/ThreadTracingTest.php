@@ -267,3 +267,78 @@ it('sends no thread value from a tool patch in an attribute, in any capture mode
     $attributes = collect($exporter->sent[0]['spans'])->pluck('attributes')->filter()->all();
     expect(json_encode($attributes))->not->toContain('team_offer')->and(json_encode($attributes))->toContain('thread.patched');
 })->with(['none', 'keys', 'diff', 'full', 'error_only']);
+
+it('puts tool.patch on the tool span of an accepted patch: the number of operations, no value', function () {
+    $exporter = ttExporter('keys');
+    fxGraph('fx-tr-toolpatch', [FxToolNode::class], FxToolThread::class);
+    FxToolNode::reset();
+    Llm::fake([fxToolCalls('offer', 'plain', 'reply_no_patch', 'bad_schema', 'explode', 'failed_with_patch'), 'Done.']);
+
+    AgenticGraph::run('fx-tr-toolpatch', new State, thread: 'conv-1');
+
+    $tools = ttSpans($exporter, 'tool')->keyBy('node_name');
+    expect($tools['offer']['attributes']['tool.patch'])->toBe(3) // set, push, inc
+        ->and($tools['plain']['attributes'])->not->toHaveKey('tool.patch')
+        ->and($tools['reply_no_patch']['attributes'])->not->toHaveKey('tool.patch')
+        ->and($tools['bad_schema']['attributes'])->not->toHaveKey('tool.patch') // refused
+        ->and($tools['explode']['attributes'])->not->toHaveKey('tool.patch')
+        ->and($tools['failed_with_patch']['attributes'])->not->toHaveKey('tool.patch')
+        ->and(json_encode(collect($tools)->pluck('attributes')))->not->toContain('team_offer');
+});
+
+it('puts tool.patch on the tool span of a run with no thread too: the tool returned the operations', function () {
+    $exporter = ttExporter('keys');
+    fxGraph('fx-tr-toolpatch-none', [FxToolNode::class], null);
+    FxToolNode::reset();
+    Llm::fake([fxToolCalls('offer'), 'Done.']);
+
+    AgenticGraph::run('fx-tr-toolpatch-none', new State);
+
+    expect(ttSpans($exporter, 'tool')[0]['attributes']['tool.patch'])->toBe(3);
+});
+
+it('puts tool.guard on the tool span when the request has a guard: allowed or refused, and the refused span fails', function () {
+    $exporter = ttExporter('keys');
+    fxGraph('fx-tr-guard', [FxToolNode::class], FxToolThread::class);
+    FxToolNode::reset();
+    FxToolNode::$guard = fn ($call) => $call->name === 'handover' ? 'A handover needs a team offer.' : null;
+    Llm::fake([fxToolCalls('plain', 'handover', 'bump'), 'Done.']);
+
+    AgenticGraph::run('fx-tr-guard', new State, thread: 'conv-1');
+
+    $tools = ttSpans($exporter, 'tool')->keyBy('node_name');
+    expect($tools['plain']['attributes']['tool.guard'])->toBe('allowed')
+        ->and($tools['plain']['status'])->toBe('success')
+        ->and($tools['bump']['attributes']['tool.guard'])->toBe('allowed')
+        ->and($tools['bump']['attributes']['tool.patch'])->toBe(1)
+        ->and($tools['handover']['attributes']['tool.guard'])->toBe('refused')
+        ->and($tools['handover']['attributes'])->not->toHaveKey('tool.patch')
+        ->and($tools['handover']['status'])->toBe('failed')
+        ->and($tools['handover']['status_code'])->toBe('ERROR');
+});
+
+it('says refused for a call that a throwing guard refused', function () {
+    $exporter = ttExporter('keys');
+    fxGraph('fx-tr-guard-throws', [FxToolNode::class], FxToolThread::class);
+    FxToolNode::reset();
+    FxToolNode::$guard = fn () => throw new RuntimeException('guard bug');
+    Llm::fake([fxToolCalls('plain'), 'Done.']);
+
+    AgenticGraph::run('fx-tr-guard-throws', new State, thread: 'conv-1');
+
+    $tool = ttSpans($exporter, 'tool')[0];
+    expect($tool['attributes']['tool.guard'])->toBe('refused')->and($tool['status'])->toBe('failed');
+});
+
+it('sends no tool.guard on a request without a guard, and no tool.patch on a tool that returned a string', function () {
+    $exporter = ttExporter('keys');
+    fxGraph('fx-tr-noguard', [FxToolNode::class], FxToolThread::class);
+    FxToolNode::reset();
+    Llm::fake([fxToolCalls('plain', 'bump'), 'Done.']);
+
+    AgenticGraph::run('fx-tr-noguard', new State, thread: 'conv-1');
+
+    $tools = ttSpans($exporter, 'tool')->keyBy('node_name');
+    expect($tools['plain']['attributes'])->not->toHaveKey('tool.guard')->not->toHaveKey('tool.patch')
+        ->and($tools['bump']['attributes'])->not->toHaveKey('tool.guard')->and($tools['bump']['attributes']['tool.patch'])->toBe(1);
+});

@@ -11,6 +11,8 @@ use Prism\Prism\Exceptions\PrismStructuredDecodingException;
 use Prism\Prism\Tool;
 use Prism\Prism\ValueObjects\Media\Media;
 use Prism\Prism\ValueObjects\Media\Text;
+use Prism\Prism\ValueObjects\ToolCall;
+use Shahzad\AgenticGraph\Contracts\StateContract;
 use Shahzad\AgenticGraph\Prompts\ChatPromptMessages;
 use Shahzad\AgenticGraph\Prompts\ChatPromptTemplate;
 use Shahzad\AgenticGraph\Prompts\PromptFile;
@@ -62,6 +64,11 @@ final class LlmRequest
     private array $terminalTools = [];
 
     private bool $holdStepText = false;
+
+    /** @var (\Closure(ToolCall, StateContract): ?string)|null */
+    private ?\Closure $guard = null;
+
+    private ?StateContract $guardState = null;
 
     private mixed $schema = null;
 
@@ -264,6 +271,24 @@ final class LlmRequest
     {
         $request = $this->with('terminalTools', array_values(array_unique($names)));
         $request->holdStepText = $holdStepText;
+
+        return $request;
+    }
+
+    /**
+     * Checks each tool call before its handler runs. The closure gets the call (name and arguments) and the state: the one
+     * you pass, and in a thread run also the patches of the tool calls that came earlier in this request. It returns null to
+     * allow the call, or a text to refuse it. A refused call runs no handler and adds no patch; the model sees `ERROR: ` and
+     * the text, and the result has that error. A refused terminal tool does not end the run. A guard that throws fails
+     * closed: the call is refused with `ERROR: tool not allowed` and the error is logged. A second call replaces the first.
+     * The tools cannot be concurrent(): a child process cannot hand a decision back, so run() throws.
+     *
+     * @param  \Closure(ToolCall, StateContract): ?string  $guard
+     */
+    public function guardTools(StateContract $state, \Closure $guard): self
+    {
+        $request = $this->with('guard', $guard);
+        $request->guardState = $state;
 
         return $request;
     }
@@ -474,6 +499,10 @@ final class LlmRequest
             }
         }
 
+        if ($this->guard !== null && ! $this->toolRequest) {
+            throw new \LogicException('guardTools() needs tools() or mcp().');
+        }
+
         $vars = $this->vars;
         $context = null;
         if ($this->context !== null) {
@@ -537,6 +566,8 @@ final class LlmRequest
             connectTimeout: $this->connectTimeout,
             terminalTools: $this->terminalTools,
             holdStepText: $this->holdStepText,
+            guard: $this->guard,
+            guardState: $this->guardState,
         );
     }
 

@@ -40,6 +40,7 @@ use Prism\Prism\ValueObjects\ToolResult;
 use Prism\Prism\ValueObjects\Usage;
 use Prism\Relay\Facades\Relay;
 use Shahzad\AgenticGraph\Contracts\PrismClient;
+use Shahzad\AgenticGraph\Contracts\StateContract;
 use Shahzad\AgenticGraph\Events\LlmCallFailed;
 use Shahzad\AgenticGraph\Events\ReasoningNotDisabled;
 use Shahzad\AgenticGraph\Events\ThreadPatchRejected;
@@ -48,19 +49,20 @@ use Shahzad\AgenticGraph\Events\ToolCallCaptured;
 use Shahzad\AgenticGraph\Exceptions\MissingModelException;
 use Shahzad\AgenticGraph\Exceptions\ReasoningException;
 use Shahzad\AgenticGraph\Exceptions\StructuredHydrationException;
-use Shahzad\AgenticGraph\Facades\Trace;
 use Shahzad\AgenticGraph\Prompts\MessageSerializer;
 use Shahzad\AgenticGraph\Streaming\PrismStreamAdapter;
 use Shahzad\AgenticGraph\Streaming\StreamContext;
 use Shahzad\AgenticGraph\Testing\LlmFake;
 use Shahzad\AgenticGraph\Threads\PatchRefused;
 use Shahzad\AgenticGraph\Threads\ThreadScope;
+use Shahzad\AgenticGraph\Tools\GuardRefused;
 use Shahzad\AgenticGraph\Tools\StatePatch;
 use Shahzad\AgenticGraph\Tools\TerminalResult;
 use Shahzad\AgenticGraph\Tools\ToolReply;
 use Shahzad\AgenticGraph\Tools\ToolRunResult;
 use Shahzad\AgenticGraph\Tracing\CaptureDepth;
 use Shahzad\AgenticGraph\Tracing\TraceContext;
+use Shahzad\AgenticGraph\Tracing\Tracer;
 
 /**
  * The one path every model call takes: it resolves settings (config, then node, then call), builds the Prism request
@@ -507,12 +509,16 @@ final class LlmExecutor
 
     /**
      * Wraps each Prism tool so its handler runs inside Trace::span (tool-internal HTTP and DB nest under the tool
-     * span) and its outcome is recorded for the response's tool results.
+     * span) and its outcome is recorded for the response's tool results. $guard is the check of LlmRequest::guardTools()
+     * (see guardCheck()): it runs inside the tool span, before the handler.
      *
      * @param  array<int, mixed>  $tools
+     * @param  (\Closure(string, array<int|string, mixed>): void)|null  $guard
      * @return array<int, mixed>
+     *
+     * @throws \LogicException a tool is concurrent() and there is a guard
      */
-    public function wrapTools(array $tools, string $toolType): array
+    public function wrapTools(array $tools, string $toolType, ?\Closure $guard = null): array
     {
         $wrapped = [];
 
@@ -522,12 +528,15 @@ final class LlmExecutor
 
                 continue;
             }
+            if ($guard !== null && $tool->isConcurrent()) {
+                throw new \LogicException("guardTools() cannot be combined with a concurrent() tool: [{$tool->name()}] runs in a child process, which cannot hand a guard decision back. Remove concurrent() from it, or guardTools().");
+            }
 
             $wrappedTool = $this->cloneToolDefinition($tool);
             $toolName = $tool->name();
 
-            $wrappedTool->using(function (...$args) use ($tool, $toolName, $toolType): string|ToolOutput {
-                return $this->executeToolWithTracing($tool, $toolName, $args, $toolType);
+            $wrappedTool->using(function (...$args) use ($tool, $toolName, $toolType, $guard): string|ToolOutput {
+                return $this->executeToolWithTracing($tool, $toolName, $args, $toolType, $guard);
             });
 
             $wrapped[] = $wrappedTool;
@@ -787,10 +796,11 @@ final class LlmExecutor
             throw new \LogicException("terminalTools() is not supported for the [{$provider}] provider: its Prism stream handler is not verified to stop before the next model call. Supported: ".implode(', ', self::TERMINAL_TOOL_PROVIDERS).'.');
         }
 
-        $tools = $this->wrapTools($call->tools, 'prism');
+        $guard = $call->guard !== null && $call->guardState !== null ? $this->guardCheck($call->guard, $call->guardState) : null;
+        $tools = $this->wrapTools($call->tools, 'prism', $guard);
         foreach ($call->mcp as ['server' => $server, 'options' => $options]) {
             $serverTools = $options['tools'] ?? Relay::tools($server);
-            array_push($tools, ...$this->wrapTools(is_array($serverTools) ? array_values($serverTools) : [], 'mcp'));
+            array_push($tools, ...$this->wrapTools(is_array($serverTools) ? array_values($serverTools) : [], 'mcp', $guard));
         }
         [$callType, $toolType] = $call->mcp !== [] ? ['mcp', 'mcp'] : ['tools', 'prism'];
 
@@ -1228,9 +1238,48 @@ final class LlmExecutor
     }
 
     /**
-     * @param  array<int|string, mixed>  $args
+     * The check that every wrapped handler runs first (LlmRequest::guardTools()). It throws GuardRefused when the guard
+     * refuses the call. The guard gets the state it was given; in a thread run the patches that earlier calls of the
+     * request made are on top of its `thread` (ThreadScope::replay()), so it can rely on what an earlier tool changed.
+     * It fails closed: a guard that throws, or returns something that is not null or a text, refuses the call, and the
+     * error is logged.
+     *
+     * @param  \Closure(ToolCall, StateContract): mixed  $guard  user code: the result is checked at run time
+     * @return \Closure(string, array<int|string, mixed>): void
      */
-    private function executeToolWithTracing(Tool $tool, string $toolName, array $args, string $toolType): string|ToolOutput
+    private function guardCheck(\Closure $guard, StateContract $state): \Closure
+    {
+        return function (string $toolName, array $args) use ($guard, $state): void {
+            try {
+                // The id is empty: the wrapper runs inside Prism's call and does not see the id the model gave.
+                $reason = $guard(new ToolCall('', $toolName, $args), ThreadScope::current()?->replay($state) ?? $state);
+                if ($reason !== null && ! is_string($reason)) {
+                    throw new \UnexpectedValueException('A tool guard returns null or a text, not '.get_debug_type($reason).'.');
+                }
+            } catch (\Throwable $e) {
+                if ((bool) config('agenticgraph.logging.enabled', true)) {
+                    Log::error('AgenticGraph: a tool guard threw, so the call was refused (fail closed).', [
+                        'execution_id' => TraceContext::tryGet()?->getExecutionId(),
+                        'node' => $this->nodeName,
+                        'tool' => $toolName,
+                        'error' => $e::class.': '.$e->getMessage(),
+                    ]);
+                }
+
+                throw GuardRefused::failedClosed();
+            }
+
+            if ($reason !== null) {
+                throw GuardRefused::because($reason);
+            }
+        };
+    }
+
+    /**
+     * @param  array<int|string, mixed>  $args
+     * @param  (\Closure(string, array<int|string, mixed>): void)|null  $guard
+     */
+    private function executeToolWithTracing(Tool $tool, string $toolName, array $args, string $toolType, ?\Closure $guard = null): string|ToolOutput
     {
         $startedAt = new \DateTimeImmutable;
         $start = microtime(true);
@@ -1243,16 +1292,30 @@ final class LlmExecutor
         ], CaptureDepth::toolArgsForSpan($args));
 
         try {
-            $output = Trace::span($toolName, function () use ($tool, $toolName, $args, &$toolSpanId): string|ToolOutput|ToolError {
+            // The tracer, not the facade: the facade passes $attributes by value, and the callback adds tool.guard and tool.patch.
+            $output = app(Tracer::class)->span($toolName, function () use ($tool, $toolName, $args, $guard, &$toolSpanId, &$attributes): string|ToolOutput|ToolError {
                 $toolSpanId = TraceContext::tryGet()?->getSpanId();
+                if ($guard !== null) {
+                    $attributes['tool.guard'] = 'refused';
+                    $guard($toolName, $args); // inside the span, before the handler: a refusal fails the tool span
+                    $attributes['tool.guard'] = 'allowed';
+                }
                 $output = $tool->handle(...$args);
-                $this->acceptPatch($tool, $toolName, $output); // inside the span: a refused patch fails the tool span
+                $operations = $this->acceptPatch($tool, $toolName, $output); // inside the span: a refused patch fails the tool span
+                if ($operations > 0) {
+                    $attributes['tool.patch'] = $operations;
+                }
 
                 return $output;
             }, $attributes, 'tool');
         } catch (\Throwable $e) {
             $this->toolErrors[$this->toolOutcomeKey($toolName, $args)][] = $e->getMessage();
-            $this->dispatchWrappedToolCallEvent($toolName, $toolType, $args, null, (microtime(true) - $start) * 1000, $startedAt, 'failed', $e instanceof PatchRefused ? 'thread_patch' : get_class($e), $e->getMessage(), $toolSpanId);
+            $errorType = match (true) {
+                $e instanceof PatchRefused => 'thread_patch',
+                $e instanceof GuardRefused => 'guard',
+                default => $e::class,
+            };
+            $this->dispatchWrappedToolCallEvent($toolName, $toolType, $args, null, (microtime(true) - $start) * 1000, $startedAt, 'failed', $errorType, $e->getMessage(), $toolSpanId);
             throw $e;
         }
 
@@ -1286,16 +1349,18 @@ final class LlmExecutor
      * ERROR text) adds none. A concurrent() tool is refused: its handler runs in a child process, so a patch could not
      * come back. In a thread run the scope checks it (ThreadScope::accept()); without a thread it is only listed.
      *
+     * @return int the number of operations of the accepted patch, 0 when the tool returned none
+     *
      * @throws PatchRefused the patch is refused: the tool call fails and the model sees PatchRefused::MESSAGE
      */
-    private function acceptPatch(Tool $tool, string $toolName, string|ToolOutput|ToolError $output): void
+    private function acceptPatch(Tool $tool, string $toolName, string|ToolOutput|ToolError $output): int
     {
         if (! $output instanceof ToolReply && ! $output instanceof TerminalResult) {
-            return;
+            return 0;
         }
         $patch = $output->patch;
         if ($patch === null || $patch->toArray() === [] || $this->detectToolError($output->result)[0] === 'failed') {
-            return;
+            return 0;
         }
 
         $scope = ThreadScope::current();
@@ -1311,6 +1376,8 @@ final class LlmExecutor
         }
 
         $this->patches[] = $patch;
+
+        return count($patch->toArray());
     }
 
     /**

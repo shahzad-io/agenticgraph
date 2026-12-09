@@ -38,12 +38,14 @@ return [
         'graph' => [
             'node_type' => 'graph',
             'top' => ['error'],
-            'attributes' => [],
+            // Only on the terminal copy of a run that has a thread (GraphBuilder::thread()). Names, numbers and field names, never a value.
+            'attributes' => ['thread.id', 'thread.version', 'thread.outcome', 'thread.saved_version', 'thread.bytes', 'thread.changed'],
         ],
         'node' => [
             'node_type' => null,
             'top' => ['attempt', 'attempt_of', 'state_diff', 'loop_context', 'error', 'annotations'],
-            'attributes' => [],
+            // Only on a node attempt that applied tool state patches: the number of operations.
+            'attributes' => ['thread.patched'],
         ],
         'llm' => [
             'node_type' => 'llm',
@@ -58,7 +60,7 @@ return [
         'tool' => [
             'node_type' => 'tool',
             'top' => ['error', 'annotations'],
-            'attributes' => ['tool.type', 'tool.provider', 'tool.input_size', 'tool.output_size', 'tool.request_id', 'gen_ai.tool.call.id', 'tool.arg_keys', 'tool.args', 'tool.result_size', 'tool.result'],
+            'attributes' => ['tool.type', 'tool.provider', 'tool.input_size', 'tool.output_size', 'tool.request_id', 'gen_ai.tool.call.id', 'tool.arg_keys', 'tool.args', 'tool.result_size', 'tool.result', 'tool.patch', 'tool.guard'],
         ],
         'db' => [
             'node_type' => 'db',
@@ -89,6 +91,8 @@ return [
             'node_type' => null,
             'top' => ['error'],
             'attributes_open' => true,
+            // Open for app spans. These are the ones the core itself sends: the thread.patch_rejected span, a child of a tool span.
+            'attributes' => ['thread.id', 'thread.patch.tool', 'thread.patch.reason', 'thread.patch.field'],
         ],
     ],
     'annotations' => [

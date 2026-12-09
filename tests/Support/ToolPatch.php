@@ -59,17 +59,31 @@ class FxToolNode extends PrismNode
     /** @var (Closure(StateContract): StateContract)|null */
     public static ?Closure $after = null;
 
+    /** @var (Closure(StateContract): StateContract)|null changes the state before the request, as a node's own write does */
+    public static ?Closure $before = null;
+
+    /** @var (Closure(ToolCall, StateContract): ?string)|null the guard of the request (guardTools), set by the guard tests */
+    public static ?Closure $guard = null;
+
     public static function reset(): void
     {
-        [self::$terminal, self::$retries, self::$attempts, self::$last, self::$ran, self::$after] = [[], 0, 0, null, [], null];
+        [self::$terminal, self::$retries, self::$attempts, self::$last, self::$ran, self::$after, self::$guard, self::$before] = [[], 0, 0, null, [], null, null, null];
     }
 
     public function execute(StateContract $state): StateContract
     {
         self::$attempts++;
-        $request = $this->llm()->prompt('Help the visitor.')->maxSteps(5)->tools(fxPatchTools());
+        if (self::$before !== null) {
+            $state = (self::$before)($state);
+        }
+        // A guarded request cannot hold a concurrent() tool (guardTools() throws), so the guard tests leave it out.
+        $tools = self::$guard === null ? fxPatchTools() : array_values(array_filter(fxPatchTools(), fn (Tool $tool): bool => ! $tool->isConcurrent()));
+        $request = $this->llm()->prompt('Help the visitor.')->maxSteps(5)->tools($tools);
         if (self::$terminal !== []) {
             $request = $request->terminalTools(self::$terminal);
+        }
+        if (self::$guard !== null) {
+            $request = $request->guardTools($state, self::$guard);
         }
         self::$last = $response = $request->run();
         $state = $state->set('reply', $response->text);
