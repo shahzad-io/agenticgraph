@@ -51,6 +51,28 @@ final class ThreadStore
     }
 
     /**
+     * Writes a thread outside a run, for tests and fixtures: the state is filled from defaults() and checked against
+     * the schema, and the version moves as a run's save moves it (1 for a new thread, +1 for a change, the same for no
+     * change). It overwrites what is stored; a run that loaded the thread before fails its save with a conflict.
+     *
+     * @param  class-string<ThreadSchema>  $schema
+     * @param  array<string, mixed>  $state
+     *
+     * @throws ThreadSchemaException the state does not fit the schema
+     */
+    public function put(string $id, string $schema, array $state): ThreadSnapshot
+    {
+        if (! is_subclass_of($schema, ThreadSchema::class)) {
+            throw new InvalidArgumentException("{$schema} is not a ThreadSchema.");
+        }
+        $state = ThreadValidator::validate($schema, $id, $state);
+        $stored = $this->get($id);
+        $this->save($id, $schema, $stored === null ? [] : $stored->state, $state, $stored === null ? 0 : $stored->version);
+
+        return $this->get($id) ?? throw new ThreadSchemaException($id, 'invalid', null, 'The thread was not stored.');
+    }
+
+    /**
      * Deletes the thread. Copies of its state in run data (final_state, checkpoints) stay until the execution prune.
      */
     public function forget(string $id): bool

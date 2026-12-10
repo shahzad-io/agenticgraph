@@ -61,7 +61,7 @@ class AgenticGraph
     }
 
     /**
-     * Read and delete conversation threads outside a run: get($id) and forget($id).
+     * Read and delete conversation threads outside a run: get($id) and forget($id). put($id, $schema, $state) writes one, for tests.
      */
     public function threads(): ThreadStore
     {
