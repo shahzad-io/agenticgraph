@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Shahzad\AgenticGraph\Tools;
 
 use Closure;
+use InvalidArgumentException;
 use Shahzad\AgenticGraph\Exceptions\ThreadSchemaException;
 use Shahzad\AgenticGraph\Threads\ThreadSchema;
 
@@ -18,7 +19,8 @@ use Shahzad\AgenticGraph\Threads\ThreadSchema;
  * Paths are dot paths below `thread`: `pending.kind` is `thread.pending.kind`. A path that is empty, has an empty
  * part, or starts with `thread` or `_thread` is refused. `forget` of a top-level field resets it to its default; of a
  * nested path it removes the key. `push` needs a list, or a field that has no value (null); `inc` needs an integer, or
- * a field that has no value. The core checks a patch when the tool returns, and applies it when the node attempt ends
+ * a field that has no value. `push($path, $value, keepLast: 10)` then keeps only the newest 10 items, so a list with a
+ * `max` rule does not grow past it. The core checks a patch when the tool returns, and applies it when the node attempt ends
  * well (see ToolReply). A patch that breaks a rule, a path or the size limit is refused as a whole.
  *
  * Immutable: every builder method returns a new patch.
@@ -26,7 +28,7 @@ use Shahzad\AgenticGraph\Threads\ThreadSchema;
 final class StatePatch
 {
     /**
-     * @param  list<array{op: 'set'|'forget'|'push'|'inc', path: string, value: mixed}>  $operations
+     * @param  list<array{op: 'set'|'forget'|'push'|'inc', path: string, value: mixed, keepLast?: positive-int}>  $operations
      */
     private function __construct(private readonly array $operations) {}
 
@@ -45,9 +47,19 @@ final class StatePatch
         return $this->with('forget', $path, null);
     }
 
-    public function push(string $path, mixed $value): self
+    /**
+     * Adds $value to the end of the list. With $keepLast, the list then keeps only its newest $keepLast items.
+     */
+    public function push(string $path, mixed $value, ?int $keepLast = null): self
     {
-        return $this->with('push', $path, $value);
+        if ($keepLast === null) {
+            return $this->with('push', $path, $value);
+        }
+        if ($keepLast < 1) {
+            throw new InvalidArgumentException('keepLast must be 1 or more.');
+        }
+
+        return new self([...$this->operations, ['op' => 'push', 'path' => $path, 'value' => $value, 'keepLast' => $keepLast]]);
     }
 
     public function inc(string $path, int $by = 1): self
@@ -56,9 +68,9 @@ final class StatePatch
     }
 
     /**
-     * The operations in order, safe for JSON.
+     * The operations in order, safe for JSON. A push with a limit also has `keepLast`.
      *
-     * @return list<array{op: 'set'|'forget'|'push'|'inc', path: string, value: mixed}>
+     * @return list<array{op: 'set'|'forget'|'push'|'inc', path: string, value: mixed, keepLast?: positive-int}>
      */
     public function toArray(): array
     {
@@ -78,7 +90,9 @@ final class StatePatch
      */
     public function apply(string $schema, string $threadId, array $thread): array
     {
-        foreach ($this->operations as ['op' => $op, 'path' => $path, 'value' => $value]) {
+        foreach ($this->operations as $operation) {
+            ['op' => $op, 'path' => $path, 'value' => $value] = $operation;
+            $keepLast = $operation['keepLast'] ?? null;
             $keys = self::keys($schema, $threadId, $path);
             $fail = fn (string $detail): ThreadSchemaException => new ThreadSchemaException($threadId, 'invalid', $path, $detail);
 
@@ -98,13 +112,13 @@ final class StatePatch
 
                     return $node;
                 }, $fail),
-                'push' => self::update($thread, $keys, true, function (array $node, string $key) use ($value, $fail): array {
+                'push' => self::update($thread, $keys, true, function (array $node, string $key) use ($value, $keepLast, $fail): array {
                     $list = $node[$key] ?? [];
                     if (! is_array($list) || ! array_is_list($list)) {
                         throw $fail('push needs a list or a field that has no value.');
                     }
                     $list[] = $value;
-                    $node[$key] = $list;
+                    $node[$key] = $keepLast === null ? $list : array_slice($list, -$keepLast);
 
                     return $node;
                 }, $fail),

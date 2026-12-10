@@ -134,3 +134,21 @@ it('is carried by a tool reply and by a terminal result, and both stay Prism too
         ->and(TerminalResult::reply('No patch.')->patch)->toBeNull()
         ->and($reply)->toBeInstanceOf(ToolOutput::class);
 });
+
+it('keeps the newest items of a list with push keepLast', function () {
+    $patch = StatePatch::make()->push('offers', 'f', keepLast: 3);
+
+    expect(spApply($patch, spThread(['offers' => ['a', 'b', 'c', 'd', 'e']])))->toBe(spThread(['offers' => ['d', 'e', 'f']]))
+        ->and(spApply($patch, spThread(['offers' => ['a']])))->toBe(spThread(['offers' => ['a', 'f']]))
+        ->and(spApply($patch, spThread()))->toBe(spThread(['offers' => ['f']]))
+        ->and($patch->toArray())->toBe([['op' => 'push', 'path' => 'offers', 'value' => 'f', 'keepLast' => 3]]);
+});
+
+it('keeps every item of a list with push and no keepLast', function () {
+    expect(spApply(StatePatch::make()->push('offers', 'f'), spThread(['offers' => ['a', 'b', 'c', 'd', 'e', 'x']])))
+        ->toBe(spThread(['offers' => ['a', 'b', 'c', 'd', 'e', 'x', 'f']]));
+});
+
+it('refuses a keepLast below 1', function () {
+    expect(fn () => StatePatch::make()->push('offers', 'f', keepLast: 0))->toThrow(InvalidArgumentException::class);
+});
