@@ -231,7 +231,7 @@ AgenticGraph::run('chat', new State(['message' => $text]), thread: (string) $con
 - Optimistic lock: a save needs the version the run read. When another run saved first, this run fails with `ThreadConflictException` and the other value stays. The core does not retry or merge. Serialize runs per thread id in the app (a queue rule keyed by the id, for example `WithoutOverlapping`): a streamed reply may be sent before the commit conflicts. With that rule a conflict is a bug signal.
 - Parallel branches: the join merges `thread` field by field, and the last branch wins a field that two branches changed (a warning names it). Let one branch write a given field.
 - A thread holds dialogue state (a goal, a pending question, counters), not the transcript. Messages stay in your tables, and so do business records that other code writes outside a run. Keep a thread small.
-- Outside a run, `AgenticGraph::threads()->get($id)` returns a `ThreadSnapshot` or null, and `->forget($id)` deletes. They cannot write. Copies of the thread stay in `final_state` and checkpoints until the execution prune removes them.
+- Outside a run, `AgenticGraph::threads()->get($id)` returns a `ThreadSnapshot` or null, and `->forget($id)` deletes. In tests, `->put($id, ChatThread::class, $state)` writes a thread before the run: the schema checks the state and the version moves as a run's save moves it. Copies of the thread stay in `final_state` and checkpoints until the execution prune removes them.
 - Change a shape with `version()` and `upgrade($data, $from)` (rename, split, type change). `seed($threadId)` fills a new thread from state that the app keeps elsewhere. A field that you only add or remove needs neither.
 - Retention: `AGENTICGRAPH_THREAD_RETENTION_DAYS`, then schedule `agenticgraph:threads:prune` (`--days=`, `--limit=`). Off by default.
 - `ThreadSaved` fires after a run that changed the thread: ids, versions, bytes and field names, never values.
@@ -251,10 +251,11 @@ ToolReply::text('The offer is recorded.', StatePatch::make()->set('pending', ['k
 TerminalResult::reply('I passed your chat to the team.', ['ticket' => $ref], StatePatch::make()->forget('pending')->set('goal', 'ticket'));
 ```
 
-- Operations: `set`, `forget`, `push`, `inc`. Paths are relative to `thread` (`pending.kind`). A path that is empty or starts with `thread` or `_thread` is refused. `forget` of a top-level field resets it to its default. `push` needs a list or no value; `inc` needs an integer or no value.
+- Operations: `set`, `forget`, `push`, `inc`. Paths are relative to `thread` (`pending.kind`). A path that is empty or starts with `thread` or `_thread` is refused. `forget` of a top-level field resets it to its default. `push` needs a list or no value; `push('offers', $x, keepLast: 10)` keeps the newest 10, so a list with `max:10` does not refuse the 11th push. `inc` needs an integer or no value.
 - The core checks the patch when the tool returns. It reaches the run state only when the node attempt ends well, so a failed or retried attempt leaves no patch and an `inc` is never counted twice. A tool that fails adds no patch. Make side effects of a tool idempotent: a retry runs them again.
 - A bad patch (path, rule or size) fails the tool call as a whole. The model sees only `ERROR: state update refused`. You get `ThreadPatchRejected` (`reason`: `bad_path`, `schema`, `too_large`, `concurrent_tool`) and a log warning. A refused terminal tool does not end the run.
 - Several calls in one step apply in call order. Two `set` on one path: the last wins and a warning is logged. A `concurrent()` tool cannot patch (a child process cannot hand it back).
+- A node that runs the model again in one attempt (it refuses the first result) calls `$this->forgetToolPatches()` before the second run. The patches collected so far in the attempt are dropped; patches after the call still apply.
 - `LlmResponse::$patches` lists the accepted patches of the request, also in a run with no thread, where they are not applied.
 - The model never sees the patch. A tool that returns a string works as before.
 

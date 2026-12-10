@@ -154,6 +154,18 @@ $handover = (new Tool)->as('request_handover')
     });
 ```
 
+`push('offers', 'team', keepLast: 10)` keeps the newest 10 items, so a list with a `max:10` rule does not refuse the patch on the 11th push.
+
+A node that runs the model a second time in one attempt, because it refused the first result, drops the patches of the first run before it asks again:
+
+```php
+$first = $request->run();
+if (! $this->acceptable($first)) {
+    $this->forgetToolPatches();   // the patches of $first do not reach the thread
+    $second = $request->run();    // the patches of this run still apply
+}
+```
+
 ## A guard on the request
 
 The guard runs before each handler. It sees the state you pass, and in a thread run the patches that the earlier calls of the same request made. A refused call runs no handler and adds no patch.
@@ -214,5 +226,7 @@ it('saves the offer in the thread', function () {
         ->and($snapshot->state['offers'])->toBe(['team']);
 });
 ```
+
+To start from a stored thread, write it with `AgenticGraph::threads()->put('conv-1', ChatThread::class, ['offers' => ['team']])` before the run. The schema checks the state (defaults fill the rest) and the version is 1 for a new thread, as after a run's save. Do not write the table or call `save()` yourself.
 
 `$run->patches` (an `LlmResponse` property) lists the accepted patches of a request, so a unit test of a node can assert them without a database.
