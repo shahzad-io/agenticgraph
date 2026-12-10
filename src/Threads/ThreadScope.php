@@ -35,6 +35,9 @@ final class ThreadScope
 
     private ?self $outer = null;
 
+    /** @var array<string, mixed> the thread of the node's input state, where the working copy starts */
+    private readonly array $start;
+
     /**
      * @param  class-string<ThreadSchema>  $schema
      * @param  array<string, mixed>  $thread
@@ -45,7 +48,9 @@ final class ThreadScope
         public readonly string $threadId,
         private readonly string $schema,
         private array $thread,
-    ) {}
+    ) {
+        $this->start = $thread;
+    }
 
     /** The scope of the attempt that is running, or null outside a thread run. */
     public static function current(): ?self
@@ -98,6 +103,15 @@ final class ThreadScope
         $this->warnWhenSetTwice($patch);
         $this->thread = $next;
         $this->patches[] = $patch;
+    }
+
+    /**
+     * Drops the patches accepted so far in this attempt (AbstractNode::forgetToolPatches()). The working copy goes back
+     * to the thread of the node's input state. Patches accepted after this still apply.
+     */
+    public function forget(): void
+    {
+        [$this->patches, $this->written, $this->thread] = [[], [], $this->start];
     }
 
     /**

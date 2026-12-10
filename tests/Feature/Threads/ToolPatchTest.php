@@ -2,6 +2,7 @@
 
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
+use Shahzad\AgenticGraph\Contracts\StateContract;
 use Shahzad\AgenticGraph\Events\ThreadSaved;
 use Shahzad\AgenticGraph\Facades\AgenticGraph;
 use Shahzad\AgenticGraph\State\State;
@@ -115,4 +116,35 @@ it('saves the patch of a streamed run', function () {
     AgenticGraph::stream('fx-tp-stream', new State, inline: true, thread: 'conv-1');
 
     expect(fxThreadState('conv-1'))->toMatchArray(['offers' => ['team'], 'stall' => 1]);
+});
+
+/** Runs the model twice in one attempt and drops the patches of the first run, as a node that refuses a result does. */
+class FxRerunNode extends FxToolNode
+{
+    public function execute(StateContract $state): StateContract
+    {
+        $request = $this->llm()->prompt('Help the visitor.')->maxSteps(5)->tools(fxPatchTools());
+        $request->run();
+        $this->forgetToolPatches();
+        self::$last = $response = $request->run();
+
+        return $state->set('reply', $response->text);
+    }
+}
+
+it('drops the patches of a first model run with forgetToolPatches() and applies the later ones', function () {
+    fxGraph('fx-tp-rerun', [FxRerunNode::class], FxToolThread::class);
+    Llm::fake([fxToolCalls('offer'), 'Refused.', fxToolCalls('push_a'), 'Kept.']);
+
+    $final = AgenticGraph::run('fx-tp-rerun', new State, thread: 'conv-1')->getFinalState();
+
+    expect(fxThreadState('conv-1'))->toBe(['goal' => 'none', 'pending' => null, 'offers' => ['a'], 'ticket_ref' => null, 'stall' => 0])
+        ->and($final->get('reply'))->toBe('Kept.');
+});
+
+it('does nothing on forgetToolPatches() in a run with no thread', function () {
+    fxGraph('fx-tp-rerun-nothread', [FxRerunNode::class], null);
+    Llm::fake([fxToolCalls('offer'), 'Refused.', 'Kept.']);
+
+    expect(AgenticGraph::run('fx-tp-rerun-nothread', new State)->getFinalState()->get('reply'))->toBe('Kept.');
 });
