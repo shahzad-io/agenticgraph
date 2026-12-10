@@ -371,7 +371,7 @@ it('walks past runs it cannot delete, so they do not use up --limit', function (
         ->assertFailed();
 
     expect(array_column($logged->getArrayCopy(), 'execution_id'))->toBe(['stuck-1', 'stuck-2', 'stuck-3'])
-        ->and($logged[0]['message'])->toMatch('/FOREIGN KEY constraint failed|Foreign key violation/');
+        ->and($logged[0]['message'])->toMatch('/FOREIGN KEY constraint failed|Foreign key violation|a foreign key constraint fails/');
     foreach (['free-1', 'free-2', 'free-3'] as $id) {
         expect(pruneFootprint($id))->toBe(PRUNE_NONE);
     }

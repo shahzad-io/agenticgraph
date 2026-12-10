@@ -1003,6 +1003,12 @@ function relBreakStartOnce(): void
 
         return;
     }
+    if (DB::getDriverName() === 'mysql') {
+        DB::statement("CREATE TRIGGER rel_no_start BEFORE UPDATE ON agenticgraph_executions FOR EACH ROW BEGIN IF NEW.status = 'running' THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'started broke'; END IF; END");
+        Event::listen(JobExceptionOccurred::class, fn () => DB::statement('DROP TRIGGER IF EXISTS rel_no_start'));
+
+        return;
+    }
     DB::statement("CREATE TRIGGER rel_no_start BEFORE UPDATE ON agenticgraph_executions WHEN NEW.status = 'running' BEGIN SELECT RAISE(ABORT, 'started broke'); END");
     Event::listen(JobExceptionOccurred::class, fn () => DB::statement('DROP TRIGGER IF EXISTS rel_no_start'));
 }

@@ -45,7 +45,7 @@ it('saves a new thread as version 1, with its schema, size and run', function ()
         ->and((int) $row->schema_version)->toBe(2)
         ->and((int) $row->version)->toBe(1)
         ->and($row->last_execution_id)->toBe('exec-1')
-        ->and((int) $row->bytes)->toBe(strlen((string) $row->state))
+        ->and((int) $row->bytes)->toBe(strlen('{"goal":"refund","stall":0}')) // the JSON the core measures; MySQL stores it with spaces
         ->and(json_decode($row->state, true))->toBe(['goal' => 'refund', 'stall' => 0]);
 });
 
