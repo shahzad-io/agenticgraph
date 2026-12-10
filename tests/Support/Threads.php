@@ -287,12 +287,17 @@ function fxThreadRow(string $id): ?object
     return DB::table('agenticgraph_threads')->where('id', $id)->first();
 }
 
-/** @return array<string, mixed> the stored state of a thread, or [] when there is no row */
+/** @return array<string, mixed> the stored state of a thread in the order of its schema defaults, or [] when there is no row */
 function fxThreadState(string $id): array
 {
     $row = fxThreadRow($id);
+    if ($row === null) {
+        return [];
+    }
+    // MySQL stores a JSON object with its keys sorted, so the order of the defaults is put back.
+    $state = json_decode($row->state, true);
 
-    return $row === null ? [] : json_decode($row->state, true);
+    return array_replace(array_intersect_key($row->schema::defaults(), $state), $state);
 }
 
 /** The id of the run that a node is part of. */

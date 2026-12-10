@@ -21,7 +21,26 @@ function expectGolden(string $name, array $actual): void
     }
 
     expect(is_file($path))->toBeTrue("Golden file {$name}.json is missing: record it on main with AGENTICGRAPH_UPDATE_GOLDEN=1.");
-    expect($json)->toBe(file_get_contents($path));
+    $flags = JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR;
+    expect(json_encode(sortedKeys($actual), $flags))
+        ->toBe(json_encode(sortedKeys(json_decode((string) file_get_contents($path), true, 512, JSON_THROW_ON_ERROR)), $flags));
+}
+
+/**
+ * The value with the keys of every JSON object sorted, and list order kept. MySQL stores a JSON object with its keys
+ * sorted, so a compare of data read back from a JSON column must not count key order.
+ */
+function sortedKeys(mixed $value): mixed
+{
+    if (! is_array($value)) {
+        return $value;
+    }
+    $value = array_map(sortedKeys(...), $value);
+    if (! array_is_list($value)) {
+        ksort($value, SORT_STRING);
+    }
+
+    return $value;
 }
 
 /**
@@ -90,7 +109,12 @@ function goldenRun(Closure $run): array
             continue;
         }
         $order = Schema::hasColumn($table, 'created_at') ? 'created_at' : 'id';
-        $rows = DB::table($table)->orderBy($order)->get()->map(fn ($row): array => (array) $row)->all();
+        $rows = DB::table($table)->orderBy($order)->orderBy('id')->get()->map(fn ($row): array => (array) $row)->all();
+        if ($table === 'agenticgraph_checkpoints') {
+            // MySQL keeps created_at to the second and the id is a uuid, so two checkpoints tie: use their sequence.
+            $sequence = fn (array $row): int => json_decode((string) $row['metadata'], true)['checkpoint_sequence'] ?? 0;
+            usort($rows, fn (array $a, array $b): int => [$a['created_at'], $sequence($a)] <=> [$b['created_at'], $sequence($b)]);
+        }
         if ($rows !== []) {
             $tables[$table] = $rows;
         }
