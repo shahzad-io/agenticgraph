@@ -42,7 +42,7 @@ AgenticGraph is the first open-source Laravel AI orchestration package, bringing
 Requirements: PHP 8.3+, Laravel 12.61.1+ or 13.12+.
 
 ```bash
-composer require agenticgraph/agenticgraph:^0.5
+composer require agenticgraph/agenticgraph:^0.6
 ```
 
 Publish the config and the migrations, then migrate:
@@ -70,6 +70,10 @@ Run data is kept until you prune it. Set `AGENTICGRAPH_EXECUTION_RETENTION_DAYS`
 ### AI assistants
 
 Run `php artisan boost:update`. It finds the AgenticGraph packages and asks which skills to add; tick `agenticgraph-core`, `agenticgraph-streaming` and `agenticgraph-tracing`, so your coding assistant knows how to build, stream and trace graphs with this package. A first-time Boost setup is `php artisan boost:install`.
+
+### Upgrading from 0.5.x
+
+Require `agenticgraph/agenticgraph:^0.6`, publish and run the package migrations, then restart long-running workers. For the full steps and the per-thread queue recipe, see [Upgrading to 0.6](https://agenticgraph.dev/docs/upgrading-to-0-6).
 
 ### Upgrading from 0.4.x
 
@@ -161,9 +165,9 @@ The three packages are released together:
 
 | Package | Version | Works with |
 |---|---|---|
-| `agenticgraph/agenticgraph` (core) | 0.5.x | PHP 8.3+, Laravel 12.61.1+ or 13.12+, Prism 0.102 |
-| `agenticgraph/vector` | 0.2.x | PHP 8.3+, Laravel 12.61.1+ or 13.12+, Prism 0.102, PostgreSQL with pgvector (0.8+ for iterative scan). Core 0.2.x, 0.3.x, 0.4.x or 0.5.x is optional (tracing) |
-| `@agenticgraph/stream-client`, `@agenticgraph/stream-react`, `@agenticgraph/stream-vue` | 0.2.x | Core 0.3.x, 0.4.x or 0.5.x on the server (stream wire contract v1.1; `BroadcastTransport` needs core 0.3.0 or later; `SSETransport` also works with core 0.2.x; the `skipped` reason of core 0.4.0 is in the types from client 0.2.1), Node.js 18+, React 18+ or Vue 3.4+ for the adapters |
+| `agenticgraph/agenticgraph` (core) | 0.6.x | PHP 8.3+, Laravel 12.61.1+ or 13.12+, Prism 0.102 |
+| `agenticgraph/vector` | 0.2.x | PHP 8.3+, Laravel 12.61.1+ or 13.12+, Prism 0.102, PostgreSQL with pgvector (0.8+ for iterative scan). Core 0.2.x, 0.3.x, 0.4.x, 0.5.x or 0.6.x is optional (tracing) |
+| `@agenticgraph/stream-client`, `@agenticgraph/stream-react`, `@agenticgraph/stream-vue` | 0.2.x | Core 0.3.x, 0.4.x, 0.5.x or 0.6.x on the server (stream wire contract v1.1; `BroadcastTransport` needs core 0.3.0 or later; `SSETransport` also works with core 0.2.x; the `skipped` reason of core 0.4.0 is in the types from client 0.2.1), Node.js 18+, React 18+ or Vue 3.4+ for the adapters |
 
 ## Quick Start
 
