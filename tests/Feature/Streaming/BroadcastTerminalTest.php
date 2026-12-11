@@ -94,7 +94,7 @@ function expectStoredTerminalThenClose(object $stream, string $streamId, string 
     expect($terminal->type())->toBe('execution_terminal')
         ->and($terminal->payload()['status'])->toBe($status)
         ->and($at)->toHaveCount(1)
-        ->and($stream->frames[$at[0]]['payload'])->toBe(StreamEventEnvelope::fromStreamEvent($terminal)->toWireArray())
+        ->and(sortedKeys($stream->frames[$at[0]]['payload']))->toBe(sortedKeys(StreamEventEnvelope::fromStreamEvent($terminal)->toWireArray()))
         ->and($stream->frames[$at[0]]['payload']['seq'])->toBe($terminal->seq())
         ->and(array_slice($events, $at[0]))->toBe(['execution_terminal', 'stream_close']);
 }
@@ -158,7 +158,7 @@ it('broadcasts the interrupted terminal and no stream_close', function () {
 
     expect($terminal->payload()['status'])->toBe('interrupted')
         ->and(end($this->stream->frames)['event'])->toBe('execution_terminal')
-        ->and(end($this->stream->frames)['payload'])->toBe(StreamEventEnvelope::fromStreamEvent($terminal)->toWireArray())
+        ->and(sortedKeys(end($this->stream->frames)['payload']))->toBe(sortedKeys(StreamEventEnvelope::fromStreamEvent($terminal)->toWireArray()))
         ->and(array_column($this->stream->frames, 'event'))->not->toContain('stream_close');
 });
 

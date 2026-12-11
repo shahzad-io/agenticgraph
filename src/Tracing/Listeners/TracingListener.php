@@ -6,6 +6,7 @@ namespace Shahzad\AgenticGraph\Tracing\Listeners;
 
 use Illuminate\Contracts\Container\BindingResolutionException;
 use Illuminate\Support\Facades\Log;
+use Shahzad\AgenticGraph\Contracts\StateContract;
 use Shahzad\AgenticGraph\Events\GraphExecutionCompleted;
 use Shahzad\AgenticGraph\Events\GraphExecutionFailed;
 use Shahzad\AgenticGraph\Events\GraphExecutionStarted;
@@ -15,9 +16,12 @@ use Shahzad\AgenticGraph\Events\NodeExecutionFailed;
 use Shahzad\AgenticGraph\Events\NodeInterrupted;
 use Shahzad\AgenticGraph\Events\NodeResumed;
 use Shahzad\AgenticGraph\Events\RouteDecided;
+use Shahzad\AgenticGraph\Events\ThreadPatchRejected;
 use Shahzad\AgenticGraph\Events\TokensUsed;
 use Shahzad\AgenticGraph\Events\ToolCallCaptured;
 use Shahzad\AgenticGraph\Execution\ExecutionContext;
+use Shahzad\AgenticGraph\Threads\PatchRefused;
+use Shahzad\AgenticGraph\Threads\ThreadSession;
 use Shahzad\AgenticGraph\Tracing\Annotations;
 use Shahzad\AgenticGraph\Tracing\CaptureDepth;
 use Shahzad\AgenticGraph\Tracing\Contracts\TracerExporter;
@@ -116,6 +120,7 @@ class TracingListener
             'started_at' => TraceTime::format($startedAt),
             'ended_at' => TraceTime::format($endedAt),
             'duration_ms' => $durationMs,
+            ...$this->threadAttributes($event->finalState),
         ]);
 
         // Capture final state based on configuration
@@ -167,6 +172,7 @@ class TracingListener
             'ended_at' => TraceTime::format($resolvedEndedAt),
             'duration_ms' => $durationMs,
             'error' => CaptureDepth::error(get_class($event->exception), $event->exception->getMessage()),
+            ...$this->threadAttributes($event->state, $event->exception),
         ]);
 
         // The state at the failure, for full and error_only
@@ -184,6 +190,19 @@ class TracingListener
             $finalState,
             $resolvedEndedAt
         );
+    }
+
+    /**
+     * The `attributes` key of the root span of a run with a thread: id, versions, outcome, size and field names. The key is
+     * absent for a run without a thread, so that span is the one 0.5 sent. A thread value is never an attribute.
+     *
+     * @return array{attributes?: array<string, string|int>}
+     */
+    private function threadAttributes(StateContract $state, ?\Throwable $failure = null): array
+    {
+        $attributes = ThreadSession::traceAttributes($state, $failure);
+
+        return $attributes === [] ? [] : ['attributes' => $attributes];
     }
 
     /**
@@ -255,6 +274,8 @@ class TracingListener
                 'values' => $stateDiff,
             ],
             'loop_context' => $loopContext,
+            // A node that applied tool patches says how many operations: a count, never a value. No key otherwise.
+            ...(($event->metadata['patched'] ?? 0) > 0 ? ['attributes' => ['thread.patched' => $event->metadata['patched']]] : []),
             ...($annotations !== null ? ['annotations' => $annotations] : []),
         ]);
     }
@@ -500,6 +521,41 @@ class TracingListener
     }
 
     /**
+     * A refused tool patch: a child span of the tool span (the event is dispatched inside it, so the current span is the
+     * tool), with the names that explain the refusal and no thread value. The tool span itself fails with the error the
+     * model saw. Type `custom`: the wire has no span type of its own for this, and adds none.
+     */
+    public function onThreadPatchRejected(ThreadPatchRejected $event): void
+    {
+        if (! $this->exporter()->isEnabled()) {
+            return;
+        }
+
+        $now = TraceTime::format(TraceTime::now());
+        $this->exporter()->addSpan([
+            'id' => uniqid('span_', true),
+            'trace_id' => $event->executionId,
+            'parent_id' => TraceContext::tryGet()?->getSpanId(),
+            'node_name' => 'thread.patch_rejected',
+            'node_type' => 'custom',
+            'span_type' => 'custom',
+            'status' => 'failed',
+            'span_kind' => 'internal',
+            'status_code' => 'ERROR',
+            'started_at' => $now,
+            'ended_at' => $now,
+            'duration_ms' => 0.0,
+            'attributes' => [
+                'thread.id' => $event->threadId,
+                'thread.patch.tool' => $event->tool,
+                'thread.patch.reason' => $event->reason,
+                ...($event->field !== null ? ['thread.patch.field' => $event->field] : []),
+            ],
+            'error' => CaptureDepth::error('thread_patch', PatchRefused::MESSAGE),
+        ]);
+    }
+
+    /**
      * Handle node interrupted event.
      */
     public function onNodeInterrupted(NodeInterrupted $event): void
@@ -657,6 +713,7 @@ class TracingListener
             TokensUsed::class => 'onTokensUsed',
             LlmCallFailed::class => 'onLlmCallFailed',
             ToolCallCaptured::class => 'onToolCallCaptured',
+            ThreadPatchRejected::class => 'onThreadPatchRejected',
             // Interrupt events
             NodeInterrupted::class => 'onNodeInterrupted',
             NodeResumed::class => 'onNodeResumed',

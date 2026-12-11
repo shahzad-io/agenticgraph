@@ -4,12 +4,15 @@ declare(strict_types=1);
 
 namespace Shahzad\AgenticGraph\Llm;
 
+use Closure;
 use Prism\Prism\Contracts\Message;
 use Prism\Prism\Enums\ToolChoice;
 use Prism\Prism\Tool;
 use Prism\Prism\ValueObjects\Media\Media;
 use Prism\Prism\ValueObjects\Media\Text;
 use Prism\Prism\ValueObjects\Messages\UserMessage;
+use Prism\Prism\ValueObjects\ToolCall;
+use Shahzad\AgenticGraph\Contracts\StateContract;
 use Shahzad\AgenticGraph\Prompts\MessageSerializer;
 
 /**
@@ -40,6 +43,8 @@ final readonly class LlmCall
      * @param  array{as: string, text: string, items: list<array{id: string|int, content: string, metadata: array<string, mixed>, score: float|null}>}|null  $context  set by context(): the variable, its text and the items
      * @param  array{name: string, version: string, hash: string}|null  $promptFile  set when chat() got a prompt file
      * @param  bool  $requireKeys  reject a structured reply, live or cached, that misses a key the schema requires (PrismRouter turns it off and checks route itself)
+     * @param  (Closure(ToolCall, StateContract): ?string)|null  $guard  runs before each tool handler: null allows the call, a text refuses it
+     * @param  StateContract|null  $guardState  the state the guard is given; with a thread run, plus the patches of the earlier calls of the request
      */
     public function __construct(
         public ?string $prompt = null,
@@ -72,6 +77,8 @@ final readonly class LlmCall
         public array $terminalTools = [],
         public bool $holdStepText = false,
         public bool $requireKeys = true,
+        public ?Closure $guard = null,
+        public ?StateContract $guardState = null,
     ) {}
 
     /**

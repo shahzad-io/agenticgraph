@@ -10,16 +10,19 @@ use Shahzad\AgenticGraph\Contracts\NodeInterface;
 use Shahzad\AgenticGraph\Contracts\StateContract;
 use Shahzad\AgenticGraph\Events\NodeExecutionFailed;
 use Shahzad\AgenticGraph\Exceptions\ExecutionEndedException;
+use Shahzad\AgenticGraph\Exceptions\ThreadException;
 use Shahzad\AgenticGraph\Middleware\LoggingMiddleware;
 use Shahzad\AgenticGraph\Middleware\TimingMiddleware;
 use Shahzad\AgenticGraph\Middleware\ValidationMiddleware;
 use Shahzad\AgenticGraph\Streaming\StreamContext;
+use Shahzad\AgenticGraph\Threads\ThreadScope;
+use Shahzad\AgenticGraph\Threads\ThreadSession;
 use Shahzad\AgenticGraph\Tracing\TraceContext;
 use Shahzad\AgenticGraph\Tracing\TraceTime;
 
 final class NodeMiddlewarePipeline
 {
-    /** @var array{spanId: ?string, attempt: int, attemptOf: ?string, startedAt: float}|null */
+    /** @var array{spanId: ?string, attempt: int, attemptOf: ?string, startedAt: float, patched: int}|null */
     private ?array $lastAttempt = null;
 
     /**
@@ -34,13 +37,27 @@ final class NodeMiddlewarePipeline
     ) {}
 
     /**
-     * The attempt that ran last: the successful one, or the final failure.
+     * The attempt that ran last: the successful one, or the final failure. `patched` is the number of tool patch
+     * operations that the successful attempt applied to the thread.
      *
-     * @return array{spanId: ?string, attempt: int, attemptOf: ?string, startedAt: float}|null
+     * @return array{spanId: ?string, attempt: int, attemptOf: ?string, startedAt: float, patched: int}|null
      */
     public function lastAttempt(): ?array
     {
         return $this->lastAttempt;
+    }
+
+    /**
+     * What the last attempt adds to the metadata of NodeExecutionCompleted: `patched` (the number of tool patch
+     * operations it applied) when there were some, else nothing, so a node without patches sends the 0.5 metadata.
+     *
+     * @return array{patched?: int}
+     */
+    public function completionMetadata(): array
+    {
+        $patched = $this->lastAttempt['patched'] ?? 0;
+
+        return $patched > 0 ? ['patched' => $patched] : [];
     }
 
     public function execute(
@@ -88,16 +105,24 @@ final class NodeMiddlewarePipeline
                         'attempt' => $attempt,
                         'attemptOf' => $spanId,
                         'startedAt' => $attemptStart,
+                        'patched' => 0,
                     ];
                     if ($this->container->bound(StreamContext::class)) {
                         $streamContext = $this->container->make(StreamContext::class);
                         $streamContext->resetNodeAttemptEmission();
                         $streamContext->enterNode($nodeName);
                     }
+                    // The tool patches of this attempt only: a retry starts again from the input state.
+                    $threadScope = ThreadScope::enter($state, $executionId, $nodeName);
 
                     try {
                         $node->onBefore($state);
                         $result = $node->execute($state);
+                        if ($threadScope !== null) {
+                            $result = $threadScope->replay($result);
+                            $this->lastAttempt['patched'] = $threadScope->operations();
+                        }
+                        ThreadSession::check($state, $result); // inside the attempt: a ThreadException is not retried
                         $node->onAfter($state, $result);
 
                         return $result;
@@ -105,8 +130,9 @@ final class NodeMiddlewarePipeline
                         // A deleted queued run: no retry and no failure event.
                         ExecutionRepository::stopIfDeletedQueuedRun($executionId);
                         $durationMs = (microtime(true) - $attemptStart) * 1000;
-                        // An execution that ended elsewhere (expired) is never retried: the worker must stop.
-                        $willRetry = $attempt <= $max && ! $e instanceof ExecutionEndedException && $node->shouldRetry($e);
+                        // An execution that ended elsewhere (expired) is never retried: the worker must stop. Neither is a
+                        // thread error: the same state would fail the same way.
+                        $willRetry = $attempt <= $max && ! $e instanceof ExecutionEndedException && ! $e instanceof ThreadException && $node->shouldRetry($e);
 
                         if ($this->container->bound(StreamContext::class)) {
                             $streamContext = $this->container->make(StreamContext::class);
@@ -139,6 +165,8 @@ final class NodeMiddlewarePipeline
                         }
 
                         usleep($delay * 1000);
+                    } finally {
+                        $threadScope?->leave();
                     }
                 }
             }
@@ -159,7 +187,7 @@ final class NodeMiddlewarePipeline
             // failure was already reported, its span stands; a middleware that rethrows or
             // replaces that exception only changes what the run fails with.
             if ($reported === null) {
-                $attempt = $this->lastAttempt ?? ['spanId' => $spanId, 'attempt' => 1, 'attemptOf' => $spanId, 'startedAt' => $pipelineStart];
+                $attempt = $this->lastAttempt ?? ['spanId' => $spanId, 'attempt' => 1, 'attemptOf' => $spanId, 'startedAt' => $pipelineStart, 'patched' => 0];
                 $traceContext = $this->resolveTraceContext();
 
                 $this->events->dispatch(new NodeExecutionFailed(

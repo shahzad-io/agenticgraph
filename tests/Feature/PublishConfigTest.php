@@ -3,6 +3,8 @@
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\ServiceProvider;
 use Shahzad\AgenticGraph\AgenticGraphServiceProvider;
+use Shahzad\AgenticGraph\Threads\ThreadSchema;
+use Shahzad\AgenticGraph\Threads\ThreadValidator;
 
 /** Publish paths are static on ServiceProvider; boot the package again with the files as the test left them. */
 function rebootForPublish(): void
@@ -54,4 +56,39 @@ it('publishes config/model_pricing_overrides.php once, when it is missing', func
 
 it('keeps the package overrides in config without a published file', function () {
     expect(config('model_pricing_overrides.models'))->toHaveKey('openai/gpt-6-luna');
+});
+
+it('ships the threads keys with their defaults, and publishes them', function () {
+    expect(config('agenticgraph.threads.max_bytes'))->toBe(65536)
+        ->and(config('agenticgraph.threads.retention_days'))->toBeNull();
+    rebootForPublish();
+
+    Artisan::call('vendor:publish', ['--tag' => 'agenticgraph-config']);
+
+    expect(file_get_contents(config_path('agenticgraph.php')))
+        ->toContain("'threads' =>", 'AGENTICGRAPH_THREAD_MAX_BYTES', 'AGENTICGRAPH_THREAD_RETENTION_DAYS');
+});
+
+class PublishThread extends ThreadSchema
+{
+    public static function defaults(): array
+    {
+        return ['note' => null];
+    }
+
+    public static function rules(): array
+    {
+        return ['note' => ['nullable', 'string']];
+    }
+}
+
+it('works with a published config that has no threads block', function () {
+    $config = config('agenticgraph');
+    unset($config['threads']);
+    config()->set('agenticgraph', $config);
+
+    expect(config('agenticgraph.threads'))->toBeNull()
+        ->and(ThreadValidator::validate(PublishThread::class, 't1', ['note' => 'hi']))->toBe(['note' => 'hi'])
+        ->and(Artisan::call('agenticgraph:threads:prune'))->toBe(0)
+        ->and(Artisan::output())->toContain('Retention is off');
 });

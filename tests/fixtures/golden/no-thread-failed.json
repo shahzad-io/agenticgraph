@@ -1,0 +1,191 @@
+{
+    "finalState": null,
+    "error": "golden failure",
+    "tables": {
+        "agenticgraph_checkpoints": [
+            {
+                "id": "<uuid>",
+                "graph_name": "ntu-failed",
+                "execution_id": "<execution>",
+                "current_node": "first",
+                "state": {
+                    "__agenticgraph_state": {
+                        "data": {
+                            "message": "hello",
+                            "visited": [
+                                "first"
+                            ],
+                            "count": 1,
+                            "nested": {
+                                "a": "x"
+                            }
+                        },
+                        "metadata": []
+                    }
+                },
+                "metadata": {
+                    "loop": {
+                        "global_iterations": 1,
+                        "path_stack": [
+                            "first"
+                        ],
+                        "node_visit_counts": {
+                            "first": 1
+                        },
+                        "cycle_completion_counts": [],
+                        "node_index_map": {
+                            "first": [
+                                0
+                            ]
+                        },
+                        "start_time": "<time>"
+                    },
+                    "checkpoint_sequence": 1
+                },
+                "created_at": "<time>"
+            }
+        ],
+        "agenticgraph_executions": [
+            {
+                "id": "<execution>",
+                "graph_name": "ntu-failed",
+                "status": "failed",
+                "stream_id": null,
+                "initial_state": {
+                    "__agenticgraph_state": {
+                        "data": {
+                            "message": "hello"
+                        },
+                        "metadata": []
+                    }
+                },
+                "final_state": null,
+                "checkpoint_node_count": 1,
+                "execution_options": {
+                    "mode": "sync",
+                    "streaming": "none",
+                    "interrupts": true,
+                    "estimated_duration_seconds": null,
+                    "node_filter": null,
+                    "event_type_filter": null
+                },
+                "duration": null,
+                "error": "golden failure",
+                "started_at": "<time>",
+                "interrupted_at": null,
+                "completed_at": null,
+                "created_at": "<time>",
+                "updated_at": "<time>",
+                "end_pending_at": null,
+                "end_claim": null,
+                "end_pending": null
+            }
+        ]
+    },
+    "events": [
+        {
+            "event": "GraphExecutionStarted",
+            "executionId": "<execution>",
+            "graphName": "ntu-failed",
+            "spanId": "<span>"
+        },
+        {
+            "event": "NodeExecutionStarted",
+            "executionId": "<execution>",
+            "nodeName": "first",
+            "spanId": null,
+            "parentSpanId": null
+        },
+        {
+            "event": "NodeExecutionTimed",
+            "node": "Ntu First",
+            "duration": "<time>"
+        },
+        {
+            "event": "CheckpointCreated",
+            "executionId": "<execution>",
+            "checkpointId": "<uuid>",
+            "nodeName": "first"
+        },
+        {
+            "event": "NodeExecutionCompleted",
+            "executionId": "<execution>",
+            "nodeName": "first",
+            "duration": "<time>",
+            "metadata": {
+                "node_type": "NtuFirstNode",
+                "attempt": 1,
+                "attempt_of": null
+            },
+            "spanId": null,
+            "parentSpanId": null
+        },
+        {
+            "event": "NodeExecutionStarted",
+            "executionId": "<execution>",
+            "nodeName": "boom",
+            "spanId": null,
+            "parentSpanId": null
+        },
+        {
+            "event": "NodeExecutionFailed",
+            "executionId": "<execution>",
+            "spanId": null,
+            "nodeName": "boom",
+            "durationMs": "<time>",
+            "retryAttempt": 1,
+            "willRetry": true,
+            "parentSpanId": "<span>",
+            "nodeType": "NtuFailingNode",
+            "attemptOf": null,
+            "stage": "node"
+        },
+        {
+            "event": "NodeExecutionFailed",
+            "executionId": "<execution>",
+            "spanId": null,
+            "nodeName": "boom",
+            "durationMs": "<time>",
+            "retryAttempt": 2,
+            "willRetry": true,
+            "parentSpanId": "<span>",
+            "nodeType": "NtuFailingNode",
+            "attemptOf": null,
+            "stage": "node"
+        },
+        {
+            "event": "NodeExecutionFailed",
+            "executionId": "<execution>",
+            "spanId": null,
+            "nodeName": "boom",
+            "durationMs": "<time>",
+            "retryAttempt": 3,
+            "willRetry": true,
+            "parentSpanId": "<span>",
+            "nodeType": "NtuFailingNode",
+            "attemptOf": null,
+            "stage": "node"
+        },
+        {
+            "event": "NodeExecutionFailed",
+            "executionId": "<execution>",
+            "spanId": null,
+            "nodeName": "boom",
+            "durationMs": "<time>",
+            "retryAttempt": 4,
+            "willRetry": false,
+            "parentSpanId": "<span>",
+            "nodeType": "NtuFailingNode",
+            "attemptOf": null,
+            "stage": "node"
+        },
+        {
+            "event": "GraphExecutionFailed",
+            "executionId": "<execution>",
+            "graphName": "ntu-failed",
+            "durationMs": "<time>",
+            "spanId": "<span>",
+            "reason": null
+        }
+    ]
+}

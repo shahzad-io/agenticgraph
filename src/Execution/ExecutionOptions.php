@@ -17,7 +17,22 @@ final class ExecutionOptions
         public readonly ?int $estimatedDurationSeconds = null,
         public readonly ?array $nodeFilter = null,
         public readonly ?array $eventTypeFilter = null,
+        public readonly ?string $thread = null,
     ) {}
+
+    /** The id of the conversation thread the run loads at its start and saves at its end. Null: no thread. */
+    public function withThread(?string $thread): self
+    {
+        return new self(
+            mode: $this->mode,
+            streaming: $this->streaming,
+            interrupts: $this->interrupts,
+            estimatedDurationSeconds: $this->estimatedDurationSeconds,
+            nodeFilter: $this->nodeFilter,
+            eventTypeFilter: $this->eventTypeFilter,
+            thread: $thread,
+        );
+    }
 
     public function withStreaming(StreamingMode $streaming): self
     {
@@ -28,6 +43,7 @@ final class ExecutionOptions
             estimatedDurationSeconds: $this->estimatedDurationSeconds,
             nodeFilter: $this->nodeFilter,
             eventTypeFilter: $this->eventTypeFilter,
+            thread: $this->thread,
         );
     }
 
@@ -43,6 +59,7 @@ final class ExecutionOptions
             estimatedDurationSeconds: $this->estimatedDurationSeconds,
             nodeFilter: self::normalizeStringListFromMixed($nodeFilter),
             eventTypeFilter: $this->eventTypeFilter,
+            thread: $this->thread,
         );
     }
 
@@ -58,6 +75,7 @@ final class ExecutionOptions
             estimatedDurationSeconds: $this->estimatedDurationSeconds,
             nodeFilter: $this->nodeFilter,
             eventTypeFilter: self::normalizeStringListFromMixed($eventTypeFilter),
+            thread: $this->thread,
         );
     }
 
@@ -68,7 +86,8 @@ final class ExecutionOptions
      *     interrupts: bool,
      *     estimated_duration_seconds: int|null,
      *     node_filter: list<string>|null,
-     *     event_type_filter: list<string>|null
+     *     event_type_filter: list<string>|null,
+     *     thread?: string
      * }
      */
     public function toArray(): array
@@ -80,7 +99,7 @@ final class ExecutionOptions
             'estimated_duration_seconds' => $this->estimatedDurationSeconds,
             'node_filter' => $this->nodeFilter,
             'event_type_filter' => $this->eventTypeFilter,
-        ];
+        ] + ($this->thread === null ? [] : ['thread' => $this->thread]); // absent without a thread: the stored row is the one 0.5 wrote
     }
 
     /**
@@ -97,6 +116,7 @@ final class ExecutionOptions
             estimatedDurationSeconds: $estimated === null ? null : (int) $estimated,
             nodeFilter: self::parseStringList($data['node_filter'] ?? null),
             eventTypeFilter: self::parseStringList($data['event_type_filter'] ?? null),
+            thread: isset($data['thread']) && is_string($data['thread']) ? $data['thread'] : null,
         );
     }
 

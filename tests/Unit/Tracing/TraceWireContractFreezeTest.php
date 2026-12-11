@@ -26,6 +26,7 @@ use Shahzad\AgenticGraph\Events\ToolCallCaptured;
 use Shahzad\AgenticGraph\Execution\ExecutionContext;
 use Shahzad\AgenticGraph\Execution\ExecutionContextManager;
 use Shahzad\AgenticGraph\Execution\ExecutionCoordinator;
+use Shahzad\AgenticGraph\Execution\ExecutionOptions;
 use Shahzad\AgenticGraph\Execution\GraphExecutor;
 use Shahzad\AgenticGraph\Execution\InterruptManager;
 use Shahzad\AgenticGraph\Execution\ParallelExecutionCoordinator;
@@ -36,6 +37,7 @@ use Shahzad\AgenticGraph\Graph\GraphRegistry;
 use Shahzad\AgenticGraph\Nodes\PrismNode;
 use Shahzad\AgenticGraph\Routers\AbstractRouter;
 use Shahzad\AgenticGraph\State\State;
+use Shahzad\AgenticGraph\Testing\Llm;
 use Shahzad\AgenticGraph\Tracing\Contracts\TracerExporter;
 use Shahzad\AgenticGraph\Tracing\ExecutionClock;
 use Shahzad\AgenticGraph\Tracing\Exporters\FileExporter;
@@ -243,7 +245,7 @@ function fzForgetRun(): void
  * vector, tool, http (200, 500, connection failure), db, streamed and cached llm calls, then a
  * job queued by the work node that finishes after the run (a continued segment with a linked span).
  * Run B: full capture depths and a failing node. Runs C and D: a node failed by middleware before
- * and after $next. Plus the builder's two size-limit envelopes.
+ * and after $next. Run F: a run with a thread, tool patches and a tool guard. Plus the builder's two size-limit envelopes.
  *
  * @return list<array<string, mixed>>
  */
@@ -340,6 +342,17 @@ function fzEnvelopes(): array
     $exporter->reset();
     fzForgetRun();
     app(GraphExecutor::class)->resumeWithInput($state->getInterruptCheckpointId(), ['ok' => true]);
+
+    // Run F: a run with a thread (GraphBuilder::thread()) whose model calls three tools in one step: one with an accepted
+    // patch (allowed by the guard), one that the guard refuses, one whose patch the core refuses. It sends every thread.*
+    // attribute (root, node and the thread.patch_rejected span) and tool.patch and tool.guard.
+    fzForgetRun();
+    FxToolNode::reset();
+    FxToolNode::$guard = fn ($call): ?string => $call->name === 'handover' ? 'A handover needs a team offer.' : null;
+    Llm::fake([fxToolCalls('offer', 'handover', 'bad_schema'), 'Done.']);
+    $threaded = GraphBuilder::create('fz-run-f')->thread(FxToolThread::class)->addNode('tools', FxToolNode::class)->setEntryPoint('tools')->addExitPoint('tools')->build();
+    app(GraphExecutor::class)->execute($threaded, new State, new ExecutionOptions(thread: 'fz-thread'));
+    FxToolNode::reset();
 
     $files = glob(fzDir().'/*/*.json') ?: [];
     sort($files);
@@ -542,6 +555,52 @@ test('contract freeze guard: every emitted key and value is in the registry, and
     }
 
     expect($problems)->toBe([]);
+});
+
+test('contract freeze guard: every thread.* attribute is in the registry, and a threaded run emits each one', function () {
+    $registry = fzRegistry();
+    $listed = [];
+    foreach ($registry['span_types'] as $type => $spec) {
+        foreach ($spec['attributes'] ?? [] as $attribute) {
+            if (str_starts_with($attribute, 'thread.') || in_array($attribute, ['tool.patch', 'tool.guard'], true)) {
+                $listed[$attribute][] = $type;
+            }
+        }
+    }
+
+    // Code to registry: a thread.* name that a file that sends attributes writes as an array key must be listed. The
+    // freeze runs only prove the names they reach; this catches a name on a path that no run reaches.
+    $problems = [];
+    foreach (['src/Tracing/Listeners/TracingListener.php', 'src/Threads/ThreadSession.php', 'src/Llm/LlmExecutor.php'] as $file) {
+        preg_match_all("/'((?:thread\\.[a-z_]+(?:\\.[a-z_]+)*)|tool\\.(?:patch|guard))'\\s*(?:=>|\\]\\s*=)/", (string) file_get_contents(dirname(__DIR__, 3).'/'.$file), $names);
+        foreach (array_unique($names[1]) as $name) {
+            if (! isset($listed[$name])) {
+                $problems[] = "{$file}: [{$name}] is not in the registry";
+            }
+        }
+    }
+
+    // Registry to code: the real runs send every one of them.
+    $sent = [];
+    foreach (fzEnvelopes() as $envelope) {
+        foreach ($envelope['spans'] ?? [] as $span) {
+            foreach (array_keys($span['attributes'] ?? []) as $attribute) {
+                $sent[$attribute][$span['span_type']] = true;
+            }
+        }
+    }
+    foreach ($listed as $attribute => $types) {
+        foreach ($types as $type) {
+            if (! isset($sent[$attribute][$type])) {
+                $problems[] = "[{$attribute}] was never sent on a {$type} span";
+            }
+        }
+    }
+
+    expect(array_keys($listed))->toEqualCanonicalizing([
+        'thread.id', 'thread.version', 'thread.outcome', 'thread.saved_version', 'thread.bytes', 'thread.changed',
+        'thread.patched', 'thread.patch.tool', 'thread.patch.reason', 'thread.patch.field', 'tool.patch', 'tool.guard',
+    ])->and($listed['thread.id'])->toBe(['graph', 'custom'])->and($problems)->toBe([]);
 });
 
 test('contract freeze guard: the merger output matches the merged block, both directions', function () {

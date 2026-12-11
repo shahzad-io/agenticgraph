@@ -10,6 +10,7 @@ use Shahzad\AgenticGraph\Contracts\NodeInterface;
 use Shahzad\AgenticGraph\Contracts\StateContract;
 use Shahzad\AgenticGraph\Streaming\Events\StreamEventImpl;
 use Shahzad\AgenticGraph\Streaming\StreamContext;
+use Shahzad\AgenticGraph\Threads\ThreadScope;
 use Shahzad\AgenticGraph\Tracing\TraceContext;
 
 abstract class AbstractNode implements NodeInterface
@@ -64,6 +65,16 @@ abstract class AbstractNode implements NodeInterface
     public function onAfter(StateContract $state, StateContract $result): void {}
 
     public function onError(\Throwable $exception, StateContract $state): void {}
+
+    /**
+     * Drops the tool patches collected so far in this node attempt, for a node that runs the model again after it
+     * refused a result: the patches of the refused run must not reach the thread. Patches of tools that run after the
+     * call still apply when the attempt ends well. Does nothing outside a thread run.
+     */
+    protected function forgetToolPatches(): void
+    {
+        ThreadScope::current()?->forget();
+    }
 
     protected function isStreaming(): bool
     {

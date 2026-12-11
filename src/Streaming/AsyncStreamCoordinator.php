@@ -11,6 +11,7 @@ use Shahzad\AgenticGraph\Execution\ExecutionRepository;
 use Shahzad\AgenticGraph\Graph\GraphRegistry;
 use Shahzad\AgenticGraph\Jobs\ExecuteGraphJob;
 use Shahzad\AgenticGraph\State\State;
+use Shahzad\AgenticGraph\Threads\ThreadSession;
 
 final class AsyncStreamCoordinator
 {
@@ -33,6 +34,8 @@ final class AsyncStreamCoordinator
                 "Please register the graph manually or add it to config/agenticgraph.php 'graphs' array."
             );
         }
+
+        ThreadSession::assertStartable($graph, $state, $options->thread); // the thread itself is read when the job starts
 
         $executionId = ExecutionId::generate();
         $streamId = StreamSession::newId();

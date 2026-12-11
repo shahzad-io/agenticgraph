@@ -131,8 +131,10 @@ function pruneFileStorage(string $dir): void
 }
 
 beforeEach(function () {
-    DB::statement('PRAGMA foreign_keys = ON');
-    expect((int) DB::selectOne('PRAGMA foreign_keys')->foreign_keys)->toBe(1);
+    if (DB::getDriverName() === 'sqlite') { // PostgreSQL and MySQL always check foreign keys
+        DB::statement('PRAGMA foreign_keys = ON');
+        expect((int) DB::selectOne('PRAGMA foreign_keys')->foreign_keys)->toBe(1);
+    }
     config()->set('agenticgraph.streaming.store.driver', 'database');
     app()->forgetInstance(StreamStoreInterface::class);
     config()->set('agenticgraph.execution.retention_days', 30);
@@ -369,7 +371,7 @@ it('walks past runs it cannot delete, so they do not use up --limit', function (
         ->assertFailed();
 
     expect(array_column($logged->getArrayCopy(), 'execution_id'))->toBe(['stuck-1', 'stuck-2', 'stuck-3'])
-        ->and($logged[0]['message'])->toContain('FOREIGN KEY constraint failed');
+        ->and($logged[0]['message'])->toMatch('/FOREIGN KEY constraint failed|Foreign key violation|a foreign key constraint fails/');
     foreach (['free-1', 'free-2', 'free-3'] as $id) {
         expect(pruneFootprint($id))->toBe(PRUNE_NONE);
     }

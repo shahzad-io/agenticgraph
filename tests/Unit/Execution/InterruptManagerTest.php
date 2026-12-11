@@ -90,6 +90,8 @@ it('captures stream context metadata on interrupt', function () {
     );
     $context = new StreamContext($session);
 
+    executionRow('exec-1');
+
     $result = $manager->handle('exec-1', 'interrupt-stream-context', 'review', new State, $context);
 
     $checkpoint = app(CheckpointManager::class)->load($result->checkpointId);
@@ -111,6 +113,8 @@ it('creates interrupt without stream metadata when no context is provided', func
     app(GraphRegistry::class)->register('interrupt-no-stream', $graph);
 
     $manager = app(InterruptServiceInterface::class);
+
+    executionRow('exec-2');
 
     $result = $manager->handle('exec-2', 'interrupt-no-stream', 'review', new State, null);
 
@@ -135,6 +139,8 @@ it('forces checkpoint save on interrupt regardless of frequency', function () {
     app(GraphRegistry::class)->register('interrupt-forced-checkpoint', $graph);
 
     $manager = app(InterruptServiceInterface::class);
+
+    executionRow('exec-3');
 
     $result = $manager->handle('exec-3', 'interrupt-forced-checkpoint', 'review', new State, null);
 

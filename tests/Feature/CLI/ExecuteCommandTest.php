@@ -1,6 +1,7 @@
 <?php
 
 use Illuminate\Support\Facades\Artisan;
+use Illuminate\Support\Facades\DB;
 use Shahzad\AgenticGraph\Contracts\StateContract;
 use Shahzad\AgenticGraph\Graph\Graph;
 use Shahzad\AgenticGraph\Graph\GraphBuilder;
@@ -53,4 +54,36 @@ it('finds a config graph from a fresh process through GraphRegistry::get()', fun
 
     expect(app(GraphRegistry::class)->get('cli-config'))->toBeInstanceOf(Graph::class)
         ->and(app(GraphRegistry::class)->get('cli-missing'))->toBeNull();
+});
+
+it('passes --thread to the run: the second call reads what the first one saved', function () {
+    fxGraph('fx-cli-chat', [FxTurnNode::class]);
+
+    $this->artisan('agenticgraph:execute', ['name' => 'fx-cli-chat', '--state' => '{"want":"refund"}', '--thread' => 'conv-1'])
+        ->expectsOutputToContain('"seen_goal": "none"')
+        ->assertSuccessful();
+    $this->artisan('agenticgraph:execute', ['name' => 'fx-cli-chat', '--thread' => 'conv-1'])
+        ->expectsOutputToContain('"seen_goal": "refund"')
+        ->assertSuccessful();
+
+    expect(fxThreadState('conv-1')['goal'])->toBe('refund')->and((int) fxThreadRow('conv-1')->version)->toBe(1);
+});
+
+it('refuses a thread graph without --thread, and --thread on a graph without a schema, before any row is written', function () {
+    fxGraph('fx-cli-chat', [FxTurnNode::class]);
+    fxGraph('fx-cli-plain', [FxTurnNode::class], schema: null);
+
+    expect(fn () => Artisan::call('agenticgraph:execute', ['name' => 'fx-cli-chat']))->toThrow(LogicException::class, 'needs a thread id')
+        ->and(fn () => Artisan::call('agenticgraph:execute', ['name' => 'fx-cli-plain', '--thread' => 'conv-1']))->toThrow(LogicException::class, 'has no thread schema')
+        ->and(fn () => Artisan::call('agenticgraph:execute', ['name' => 'fx-cli-chat', '--thread' => '']))->toThrow(InvalidArgumentException::class, 'The thread id must be text')
+        ->and(DB::table('agenticgraph_executions')->count())->toBe(0)
+        ->and(DB::table('agenticgraph_threads')->count())->toBe(0);
+});
+
+it('runs a graph without a thread as before when --thread is not given', function () {
+    fxGraph('fx-cli-plain', [FxTurnNode::class], schema: null);
+
+    $this->artisan('agenticgraph:execute', ['name' => 'fx-cli-plain', '--state' => '{"want":"x"}'])->assertSuccessful();
+
+    expect(DB::table('agenticgraph_threads')->count())->toBe(0);
 });

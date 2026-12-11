@@ -14,7 +14,7 @@ function agenticgraphSchema(): array
 {
     $schema = [];
 
-    foreach (['agenticgraph_executions', 'agenticgraph_checkpoints', 'stream_events', 'agenticgraph_interrupts'] as $table) {
+    foreach (['agenticgraph_executions', 'agenticgraph_checkpoints', 'stream_events', 'agenticgraph_interrupts', 'agenticgraph_threads'] as $table) {
         $columns = array_map(fn (array $column): array => array_intersect_key($column, array_flip(['name', 'type', 'nullable', 'default'])), Schema::getColumns($table));
         $indexes = array_map(fn (array $index): array => [$index['columns'], $index['unique']], Schema::getIndexes($table));
         $foreignKeys = array_map(fn (array $key): array => [$key['columns'], $key['foreign_table'], $key['on_delete']], Schema::getForeignKeys($table));
@@ -34,7 +34,7 @@ function dropAgenticgraphTables(): void
 {
     Schema::disableForeignKeyConstraints();
 
-    foreach (['agenticgraph_checkpoints', 'agenticgraph_executions', 'stream_events', 'agenticgraph_interrupts', 'agenticgraph_batch_results', 'migrations'] as $table) {
+    foreach (['agenticgraph_checkpoints', 'agenticgraph_executions', 'stream_events', 'agenticgraph_interrupts', 'agenticgraph_batch_results', 'agenticgraph_threads', 'migrations'] as $table) {
         Schema::dropIfExists($table);
     }
 
@@ -165,4 +165,39 @@ it('guards the end marker migration both ways', function () {
     $migration->up();
     $migration->up();
     expect(endMarkerColumns())->toHaveCount(3)->and(endMarkerIndexes())->toBe([['end_pending_at']]);
+});
+
+const THREADS_COLUMNS = ['bytes', 'created_at', 'id', 'last_execution_id', 'schema', 'schema_version', 'state', 'updated_at', 'version'];
+
+it('creates the threads table, with an index on updated_at, on a fresh install and on an app upgraded from 0.1.0', function (bool $upgrade) {
+    if ($upgrade) {
+        File::copyDirectory(__DIR__.'/../fixtures/migrations-v0.1.0', database_path('migrations'));
+    }
+
+    publishAndMigrate();
+
+    $columns = array_column(Schema::getColumns('agenticgraph_threads'), 'nullable', 'name');
+    ksort($columns);
+    expect(Schema::hasTable('agenticgraph_threads'))->toBeTrue()
+        ->and(array_keys($columns))->toBe(THREADS_COLUMNS)
+        ->and($columns['last_execution_id'])->toBeTrue()
+        ->and($columns['state'])->toBeFalse()
+        ->and(array_column(Schema::getIndexes('agenticgraph_threads'), 'columns'))->toContain(['updated_at'])
+        ->and(Schema::getForeignKeys('agenticgraph_threads'))->toBe([]);
+})->with(['fresh install' => false, 'upgraded from 0.1.0' => true]);
+
+it('guards the threads migration both ways, and leaves the other tables alone', function () {
+    $before = agenticgraphSchema();
+    $migration = include __DIR__.'/../../database/migrations/zzzz_create_agenticgraph_threads_table.php';
+
+    $migration->up(); // TestCase already ran it
+    expect(agenticgraphSchema())->toBe($before);
+
+    $migration->down();
+    $migration->down();
+    expect(Schema::hasTable('agenticgraph_threads'))->toBeFalse()
+        ->and(Schema::hasTable('agenticgraph_executions'))->toBeTrue();
+
+    $migration->up();
+    expect(agenticgraphSchema())->toBe($before);
 });

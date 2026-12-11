@@ -184,8 +184,10 @@ function deletedResumeHandle(ResumeExecutionJob $job): void
 }
 
 beforeEach(function () {
-    DB::statement('PRAGMA foreign_keys = ON');
-    expect((int) DB::selectOne('PRAGMA foreign_keys')->foreign_keys)->toBe(1);
+    if (DB::getDriverName() === 'sqlite') { // PostgreSQL and MySQL always check foreign keys
+        DB::statement('PRAGMA foreign_keys = ON');
+        expect((int) DB::selectOne('PRAGMA foreign_keys')->foreign_keys)->toBe(1);
+    }
 
     $this->checkpointDir = sys_get_temp_dir().'/ag-deleted-'.bin2hex(random_bytes(6));
     app()->bind(FileStorage::class, fn () => new FileStorage($this->checkpointDir));

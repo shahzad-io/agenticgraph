@@ -1,6 +1,6 @@
 ---
 name: agenticgraph-core
-description: "Build AgenticGraph agent graphs in Laravel: GraphBuilder, nodes (AbstractNode, PrismNode), state, edges, routers, cyclic and parallel graphs, interrupts and checkpoints, MCP tools, middleware, lifecycle events, the CLI, and testing graphs and nodes."
+description: "Build AgenticGraph agent graphs in Laravel: GraphBuilder, nodes (AbstractNode, PrismNode), state, conversation state across runs (threads), tool state patches and tool guards, edges, routers, cyclic and parallel graphs, interrupts and checkpoints, MCP tools, middleware, lifecycle events, the CLI, and testing graphs and nodes."
 ---
 
 # AgenticGraph Core
@@ -160,7 +160,7 @@ final class SummaryNode extends PrismNode
 - Retrieved documents go through `context($items, as: 'context', format: ?PromptTemplate, separator: "\n\n")`, never through a hand-built string in `vars()`. `$items`: a list of `id`/`content`/`metadata`/`score` arrays, or any object with `toContextItems()` (a vector `SearchResult`; core never imports vector). `format:` renders each item from its metadata plus `id`, `content`, `score` (missing key throws). The joined text is a value for `{context}`, never interpolated; the same name in `vars()` throws. `run()->sources()` returns the items (`id`, `metadata`, `score`); the llm span gets `context.count` and `context.ids` (first 20); `explain()['context']` shows the text and count. Store `toContextItems()` (plain arrays) on state when retrieval and generation are separate nodes.
 - `schema($schema)` then `structured(): array`; the root schema should be an `ObjectSchema`. A schema with tools throws. `->as(Dto::class)->data()` hydrates the reply into a class (reflection; `#[ListOf]` for lists; errors name the path). Constrain values in the schema first (enums, required fields; measured 3 of 20 calls retried without the enum, 0 of 20 with it); the retry (`agenticgraph.prism.structured.retries`, default `1`, error fed back; `->structuredRetries($n)` for one call) is a safety net. A reply that misses a key the schema requires (nested objects and array items too) is retried the same way, then throws `StructuredHydrationException` (core 0.4.0); a cached reply that misses one is a cache miss. Presence only: no types, enum values, extra keys, `anyOf` or `$ref`. List a key in `requiredFields` only when the reply must have it; a nullable required key must be present and may be null. `->structuredMode('json')` is OpenAI only and throws elsewhere. `run()->usage` sums every attempt and is null when one attempt's usage is unknown.
 - `tools()`, `mcp($server)`, `toolChoice()`, `maxSteps()`: one step and Prism's tool choice by default. Raise `maxSteps` for a tool loop. `run()` returns an `LlmResponse` with the tool calls and results of every step and `steps` (each step's text, tool calls, results, usage, finish reason); `text` is the final step's.
-- `terminalTools(['name'], holdStepText: false)`: when that tool returns without an error, the run ends with no further model call and `text` is the tool's text, word for word (also as `text_delta` in a streamed run). The steps keep the call and the result; `LlmResponse::$terminalTool` names the tool. A handler can return `TerminalResult::reply($text, $data)` (`Shahzad\AgenticGraph\Tools`) to add `$terminalData`. Model text before the call in the same step stays in `steps[n]->text`; in a streamed run it has already been sent unless `holdStepText: true`, which holds each step's text until the step ends and drops it when the step calls a terminal tool. Supported providers: openai, anthropic, deepseek, gemini, groq, mistral, ollama, openrouter, xai, z; any other throws a `LogicException` before the request. An unknown tool name throws.
+- `terminalTools(['name'], holdStepText: false)`: when that tool returns without an error, the run ends with no further model call and `text` is the tool's text, word for word (also as `text_delta` in a streamed run). The steps keep the call and the result; `LlmResponse::$terminalTool` names the tool. A handler can return `TerminalResult::reply($text, $data)` (`Shahzad\AgenticGraph\Tools`) to add `$terminalData`; a third argument, a `StatePatch`, changes the thread (see Task: keep conversation state). Model text before the call in the same step stays in `steps[n]->text`; in a streamed run it has already been sent unless `holdStepText: true`, which holds each step's text until the step ends and drops it when the step calls a terminal tool. Supported providers: openai, anthropic, deepseek, gemini, groq, mistral, ollama, openrouter, xai, z; any other throws a `LogicException` before the request. An unknown tool name throws.
 - Settings: config, then node properties (`$model`, `$maxTokens`, `$temperature`, `$providerOptions`, `$trackTokens`), then the call. Provider options have no config layer. `->temperature($value)` (0 to 2, else `InvalidArgumentException`) is over `$temperature` and `agenticgraph.prism.temperature` (default null: none sent), applies on every path and is in the cache key; it is not checked against the model: some reasoning models accept a temperature only with reasoning off, otherwise the provider rejects the call and it appears as a failed LLM call. `->timeout($seconds, $connectSeconds)` overrides `agenticgraph.api.timeout` / `connect_timeout` for one call (no node layer); each tool step and structured retry is its own HTTP request, and a streamed reply must finish within it. `reasoning()` (level or `budget:`) resolves node, then call, with no config layer; it throws when the provider cannot apply it (the DeepSeek provider, a budget on OpenAI or Ollama, Anthropic with a forced tool choice, an Anthropic level without `agenticgraph.prism.reasoning.budgets.*`, `off` on OpenAI without `agenticgraph.prism.reasoning.off.openai`, whose value is model-specific: `none`, `minimal`; for one node use raw `providerOptions(['reasoning' => ['effort' => ...]])`). `thoughtTokens` is null when the provider does not report it. `explain()` shows each setting with its source, the stream and cache decisions, the cache key and the `context()` text, without calling the model.
 - Caching: off by default. Chat replies call `withoutCache()` (rule 4); `withCache($ttlMinutes)` turns it on for one request. Tool and MCP requests never cache.
 - Streaming when the run streams: text and chat; `schema()` only with a Prism `Schema` and `prompt()`; tool runs (every step) and MCP. In a multi-step run `run()->text` (and the hooks' `finalText`) is the final step; `steps` (and the hooks' `text`) hold the narration. Decide in the app which to persist. A structured retry after a streamed attempt runs without streaming. `withoutStreaming()` keeps one request off the stream (no model events, full reply returned) while the run streams its other events: hold an answer until a check has run.
@@ -195,6 +195,99 @@ $state->get('missing', 'default');
 - Store plain data. Mutating objects in place breaks diffs and checkpoints.
 
 Docs: `/docs/state`, `/docs/api/state`
+
+## Task: keep conversation state
+
+Core 0.6.0. A thread is the state of one conversation, kept between runs. It is opt in: a graph without `thread()` runs as before.
+
+```php
+use Shahzad\AgenticGraph\Facades\AgenticGraph;
+use Shahzad\AgenticGraph\Graph\GraphBuilder;
+use Shahzad\AgenticGraph\State\State;
+use Shahzad\AgenticGraph\Threads\ThreadSchema;
+
+final class ChatThread extends ThreadSchema
+{
+    public static function defaults(): array   // every field, with its start value: the only top-level fields
+    {
+        return ['goal' => 'none', 'pending' => null, 'offers' => [], 'stall' => 0];
+    }
+
+    public static function rules(): array      // Laravel rules, with dot paths
+    {
+        return ['goal' => ['required', 'in:none,refund,ticket'], 'offers' => ['array', 'max:10'], 'stall' => ['integer', 'min:0', 'max:20']];
+    }
+}
+
+$graph = GraphBuilder::create('chat')->thread(ChatThread::class)->addNode('agent', AgentNode::class)->setEntryPoint('agent')->addExitPoint('agent')->build();
+
+AgenticGraph::run('chat', new State(['message' => $text]), thread: (string) $conversation->id);
+```
+
+- `thread:` is the last parameter of `run()`, `dispatch()`, `stream()` and `broadcast()`. Also `ExecutionOptions::withThread($id)` and `agenticgraph:execute chat --thread=ID`. The id is a non-empty string of 255 characters or less. A graph with a schema and no id, or an id and no schema, throws `LogicException` before a row is written. The core never takes an id from HTTP: check that the visitor owns the thread before you pass it.
+- A node reads and writes the slice with the normal State API: `$state->get('thread.goal')`, `$state->set('thread.goal', 'refund')`. The keys `thread` and `_thread` are reserved in a threaded graph; an input state that has them throws. A node must leave `_thread` as it got it.
+- The run loads the thread when it starts and saves it with the run end, in one transaction. A run that fails, expires or is skipped saves nothing. A run that did not change the thread writes nothing. An interrupted run saves nothing while it waits; after the resume it saves against the version it first read.
+- Checks: rules, unknown top-level fields and size (`threads.max_bytes`, env `AGENTICGRAPH_THREAD_MAX_BYTES`, default 65536), after each node attempt that changed `thread` and again at the commit. A bad thread throws `ThreadSchemaException`; it is never retried.
+- Optimistic lock: a save needs the version the run read. When another run saved first, this run fails with `ThreadConflictException` and the other value stays. The core does not retry or merge. Serialize runs per thread id in the app (a queue rule keyed by the id, for example `WithoutOverlapping`): a streamed reply may be sent before the commit conflicts. With that rule a conflict is a bug signal.
+- Parallel branches: the join merges `thread` field by field, and the last branch wins a field that two branches changed (a warning names it). Let one branch write a given field.
+- A thread holds dialogue state (a goal, a pending question, counters), not the transcript. Messages stay in your tables, and so do business records that other code writes outside a run. Keep a thread small.
+- Outside a run, `AgenticGraph::threads()->get($id)` returns a `ThreadSnapshot` or null, and `->forget($id)` deletes. In tests, `->put($id, ChatThread::class, $state)` writes a thread before the run: the schema checks the state and the version moves as a run's save moves it. Copies of the thread stay in `final_state` and checkpoints until the execution prune removes them.
+- Change a shape with `version()` and `upgrade($data, $from)` (rename, split, type change). `seed($threadId)` fills a new thread from state that the app keeps elsewhere. A field that you only add or remove needs neither.
+- Retention: `AGENTICGRAPH_THREAD_RETENTION_DAYS`, then schedule `agenticgraph:threads:prune` (`--days=`, `--limit=`). Off by default.
+- `ThreadSaved` fires after a run that changed the thread: ids, versions, bytes and field names, never values.
+- Upgrade: publish and run the migration (table `agenticgraph_threads`, same connection as `agenticgraph_executions`), and restart queue workers.
+- Tracing: the root span has `thread.id`, `thread.version`, `thread.outcome` and, after a save, `thread.saved_version`, `thread.bytes`, `thread.changed`. The state capture settings treat the key `thread` like any other. With `AGENTICGRAPH_STREAM_EXPOSE_FINAL_STATE` on and no `AGENTICGRAPH_STREAM_FINAL_STATE_KEYS`, the browser gets `thread` and `_thread`: set the keys.
+
+### Change the thread from a tool
+
+A tool cannot read state, so it returns text for the model and a `StatePatch`:
+
+```php
+use Shahzad\AgenticGraph\Tools\StatePatch;
+use Shahzad\AgenticGraph\Tools\TerminalResult;
+use Shahzad\AgenticGraph\Tools\ToolReply;
+
+ToolReply::text('The offer is recorded.', StatePatch::make()->set('pending', ['kind' => 'team_offer'])->push('offers', 'team')->inc('stall'));
+TerminalResult::reply('I passed your chat to the team.', ['ticket' => $ref], StatePatch::make()->forget('pending')->set('goal', 'ticket'));
+```
+
+- Operations: `set`, `forget`, `push`, `inc`. Paths are relative to `thread` (`pending.kind`). A path that is empty or starts with `thread` or `_thread` is refused. `forget` of a top-level field resets it to its default. `push` needs a list or no value; `push('offers', $x, keepLast: 10)` keeps the newest 10, so a list with `max:10` does not refuse the 11th push. `inc` needs an integer or no value.
+- The core checks the patch when the tool returns. It reaches the run state only when the node attempt ends well, so a failed or retried attempt leaves no patch and an `inc` is never counted twice. A tool that fails adds no patch. Make side effects of a tool idempotent: a retry runs them again.
+- A bad patch (path, rule or size) fails the tool call as a whole. The model sees only `ERROR: state update refused`. You get `ThreadPatchRejected` (`reason`: `bad_path`, `schema`, `too_large`, `concurrent_tool`) and a log warning. A refused terminal tool does not end the run.
+- Several calls in one step apply in call order. Two `set` on one path: the last wins and a warning is logged. A `concurrent()` tool cannot patch (a child process cannot hand it back).
+- A node that runs the model again in one attempt (it refuses the first result) calls `$this->forgetToolPatches()` before the second run. The patches collected so far in the attempt are dropped; patches after the call still apply.
+- `LlmResponse::$patches` lists the accepted patches of the request, also in a run with no thread, where they are not applied.
+- The model never sees the patch. A tool that returns a string works as before.
+
+### Check a call before it runs
+
+```php
+use Prism\Prism\ValueObjects\ToolCall;
+use Shahzad\AgenticGraph\Contracts\StateContract;
+
+$run = $this->llm()
+    ->prompt('{message}')
+    ->vars(['message' => $state->get('message')])
+    ->tools([$search, $offerTeam, $handover])
+    ->terminalTools(['request_handover'])
+    ->guardTools($state, function (ToolCall $call, StateContract $state): ?string {
+        $needsOffer = $call->name === 'request_handover' && $state->get('thread.pending.kind') !== 'team_offer';
+
+        return $needsOffer ? 'A handover needs a team offer that the visitor accepted.' : null;
+    })
+    ->maxSteps(5)
+    ->run();
+```
+
+- `null` allows the call. A text refuses it: the handler does not run, no patch is added, the model sees `ERROR: ` and the text, and the tool result has that `error`. A refused terminal tool does not end the run.
+- The closure gets the `$state` you passed. In a thread run the patches of the earlier calls of the same request are on its `thread`, so a guard can rely on what a tool changed a moment ago. Your own earlier writes to `thread` stay.
+- A guard that throws, or returns anything but null or a text, fails closed: the call is refused with `ERROR: tool not allowed` and the error is logged.
+- `guardTools()` needs `tools()` or `mcp()`, and `run()` throws `LogicException` when a tool is `concurrent()`. A second call replaces the first. The tool span has `tool.guard` (`allowed` or `refused`) and, for an accepted patch, `tool.patch` (the number of operations). `ToolCallCaptured` has `errorType` `guard`.
+- To leave a tool out for the whole request, build the list in PHP before `tools()`. A guard is for what can change inside the request.
+
+Examples: [references/threads.md](references/threads.md)
+
+Docs: `/docs/threads`, `/docs/nodes`
 
 ## Task: route between nodes
 
@@ -437,5 +530,9 @@ Docs: `/docs/guide-testing`
 | Hand-built graph job does nothing | No run row. Call `ExecutionRepository`'s `queued()` first |
 | `the required key [...] is missing` | The reply or the `Llm::fake()` reply lacks a key the schema requires |
 | Resume finds nothing after deploy | Different `AGENTICGRAPH_STORAGE`, or persistence off |
+| `ThreadConflictException` | Two runs of one thread overlapped. Serialize runs per thread id in the app |
+| `ThreadSchemaException` | A node or a tool wrote a field that breaks `rules()`, an unknown top-level field, or too many bytes |
+| The model says `ERROR: state update refused` | The core refused a tool patch. The reason is in `ThreadPatchRejected` and the log |
+| The model says `ERROR: tool not allowed` | A `guardTools()` closure threw. See the log |
 
 Docs: `/docs/guide-troubleshooting`

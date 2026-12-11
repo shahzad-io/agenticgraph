@@ -156,7 +156,7 @@ class ExecuteNodeJob implements ShouldQueue
                 $inputState,
                 $result,
                 microtime(true) - $successStart,
-                ['node_type' => $node::class, 'attempt' => $attempt['attempt'] ?? 1, 'attempt_of' => $spanId],
+                ['node_type' => $node::class, 'attempt' => $attempt['attempt'] ?? 1, 'attempt_of' => $spanId, ...$pipeline->completionMetadata()],
                 $attempt['spanId'] ?? $spanId,
                 TraceTime::fromMicrotime($successStart),
                 $this->parentSpanId

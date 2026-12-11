@@ -176,6 +176,7 @@ it('streams interrupt_payload on node_interrupt via broadcast sink', function ()
     $context = new StreamContext($session, $sink);
 
     $manager = app(InterruptServiceInterface::class);
+    executionRow('exec-interrupt-payload');
     $manager->handle('exec-interrupt-payload', 'stream-interrupt-payload-broadcast', 'review', new State, $context);
 
     expect($capturedWire)->not->toBeNull();
@@ -225,6 +226,7 @@ it('omits interrupt_payload on broadcast node_interrupt when getInterruptPayload
     $context = new StreamContext($session, $sink);
 
     $manager = app(InterruptServiceInterface::class);
+    executionRow('exec-interrupt-baseline');
     $manager->handle('exec-interrupt-baseline', 'stream-interrupt-baseline-broadcast', 'approve', new State, $context);
 
     expect($capturedWire)->not->toBeNull();
@@ -254,6 +256,7 @@ it('streams interrupt_payload via memory sink for direct interrupt manager path'
     );
     $context = new StreamContext($session, $sink);
 
+    executionRow('exec-memory-interrupt');
     app(InterruptServiceInterface::class)->handle(
         'exec-memory-interrupt',
         'stream-interrupt-payload-memory',

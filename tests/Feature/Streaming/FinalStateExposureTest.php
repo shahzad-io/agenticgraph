@@ -181,9 +181,9 @@ it('sends only allowlisted top-level keys when expose is true with keys', functi
     $handle = finalStateRunIterator();
     $expected = ['response' => 'visible answer'];
 
-    expect(finalStateTerminalPayload($handle)['final_state'])->toBe($expected)
+    expect(sortedKeys(finalStateTerminalPayload($handle)['final_state']))->toBe(sortedKeys($expected))
         ->and(finalStateBroadcastClose(new FinalStateRecordingBroadcaster)['meta']['final_state'])->toBe($expected)
-        ->and(finalStateReplayUnavailablePayload($handle)['final_state'])->toBe($expected);
+        ->and(sortedKeys(finalStateReplayUnavailablePayload($handle)['final_state']))->toBe(sortedKeys($expected));
 });
 
 it('sends the full plain state when expose is true and keys is null', function () {
@@ -196,9 +196,9 @@ it('sends the full plain state when expose is true and keys is null', function (
         'response' => 'visible answer',
     ];
 
-    expect(finalStateTerminalPayload($handle)['final_state'])->toBe($expected)
+    expect(sortedKeys(finalStateTerminalPayload($handle)['final_state']))->toBe(sortedKeys($expected))
         ->and(finalStateBroadcastClose(new FinalStateRecordingBroadcaster)['meta']['final_state'])->toBe($expected)
-        ->and(finalStateReplayUnavailablePayload($handle)['final_state'])->toBe($expected);
+        ->and(sortedKeys(finalStateReplayUnavailablePayload($handle)['final_state']))->toBe(sortedKeys($expected));
 });
 
 it('sends final_state on replay_unavailable only when the execution belongs to the stream', function () {

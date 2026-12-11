@@ -23,6 +23,7 @@ describe('phase 1 checkpoint fixes', function () {
         config(['agenticgraph.storage' => 'file']);
 
         $executionId = 'exec-file-'.uniqid();
+        executionRow($executionId);
 
         foreach (['step_a', 'step_b', 'step_c'] as $index => $node) {
             $checkpoint = new Checkpoint;
@@ -55,6 +56,7 @@ describe('phase 1 checkpoint fixes', function () {
     it('loadLatestForExecution returns last checkpoint when created_at ties', function () {
         $storage = new DatabaseStorage;
         $executionId = 'exec-tie-'.uniqid();
+        executionRow($executionId);
         $sameTimestamp = new DateTimeImmutable('2026-01-01 12:00:00.000000');
 
         foreach (['step_a', 'step_b', 'step_c'] as $index => $node) {
@@ -93,6 +95,7 @@ describe('phase 1 checkpoint fixes', function () {
         $manager = app(CheckpointManager::class);
         $storage = app(StorageInterface::class);
         $executionId = 'exec-resume-'.uniqid();
+        executionRow($executionId);
 
         $checkpoint = new Checkpoint;
         $checkpoint->graphName = 'phase1-graph';

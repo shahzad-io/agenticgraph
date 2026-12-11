@@ -8,6 +8,7 @@ use JsonSerializable;
 use Prism\Prism\Enums\FinishReason;
 use Prism\Prism\ValueObjects\ToolCall;
 use Prism\Prism\ValueObjects\Usage;
+use Shahzad\AgenticGraph\Tools\StatePatch;
 use Shahzad\AgenticGraph\Tools\ToolRunResult;
 
 /**
@@ -30,6 +31,7 @@ final class LlmResponse implements JsonSerializable
      * @param  array<string, mixed>  $terminalData  the data of its TerminalResult
      * @param  string|null  $provider  the provider that answered (null on a response not built by a request)
      * @param  bool  $heldText  the text of the last step was held (holdStepText) and never sent: the terminal tool's reply replaced it
+     * @param  list<StatePatch>  $patches  the state patches that tools returned and the core accepted, in call order, also in a run with no thread (where they are not applied); not part of toArray()
      */
     public function __construct(
         public readonly string $text = '',
@@ -49,6 +51,7 @@ final class LlmResponse implements JsonSerializable
         public readonly ?string $provider = null,
         public readonly ?string $model = null,
         public readonly bool $heldText = false,
+        public readonly array $patches = [],
     ) {}
 
     /**

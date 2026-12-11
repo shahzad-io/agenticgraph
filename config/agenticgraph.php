@@ -79,6 +79,15 @@ return [
         ],
     ],
 
+    // Conversation state across runs (GraphBuilder::thread(), table agenticgraph_threads). Opt in per graph.
+    'threads' => [
+        // The most JSON bytes one thread may hold. A thread is dialogue state, not a log.
+        'max_bytes' => env('AGENTICGRAPH_THREAD_MAX_BYTES', 65536),
+        // agenticgraph:threads:prune (schedule it) deletes threads that no run touched for this many days.
+        // Null or 0, the default, is off.
+        'retention_days' => env('AGENTICGRAPH_THREAD_RETENTION_DAYS'),
+    ],
+
     'lock' => [
         'timeout' => env('AGENTICGRAPH_LOCK_TIMEOUT', 10),
         'block_timeout' => env('AGENTICGRAPH_LOCK_BLOCK_TIMEOUT', 5),

@@ -131,6 +131,7 @@ it('warns on in-process parallel merge when branches clobber the same key', func
         );
 
     $coordinator = makeParallelCollisionCoordinator($logger);
+    executionRow('exec-pmc-in-process');
     $result = $coordinator->executeParallel(
         $graph,
         ['branch_a', 'branch_b'],
@@ -154,6 +155,7 @@ it('does not warn on in-process merge when branches write the same value to the 
     $logger->shouldReceive('warning')->never();
 
     $coordinator = makeParallelCollisionCoordinator($logger);
+    executionRow('exec-pmc-same-value');
     $result = $coordinator->executeParallel(
         $graph,
         ['branch_a', 'branch_b'],
@@ -179,6 +181,7 @@ it('does not warn on in-process merge when branches write unique keys', function
     $logger->shouldReceive('warning')->never();
 
     $coordinator = makeParallelCollisionCoordinator($logger);
+    executionRow('exec-pmc-unique-keys');
     $result = $coordinator->executeParallel(
         $graph,
         ['technical', 'market'],
@@ -203,6 +206,7 @@ it('does not warn on in-process merge for pre-existing keys left unchanged', fun
     $logger->shouldReceive('warning')->never();
 
     $coordinator = makeParallelCollisionCoordinator($logger);
+    executionRow('exec-pmc-pre-existing');
     $result = $coordinator->executeParallel(
         $graph,
         ['branch_a', 'branch_b'],

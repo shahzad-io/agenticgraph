@@ -2,11 +2,11 @@
 
 use Illuminate\Bus\Batch;
 use Illuminate\Support\Facades\Bus;
-use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use Shahzad\AgenticGraph\Contracts\ParallelExecutorInterface;
 use Shahzad\AgenticGraph\Contracts\RouterInterface;
 use Shahzad\AgenticGraph\Contracts\StateContract;
+use Shahzad\AgenticGraph\Contracts\StorageInterface;
 use Shahzad\AgenticGraph\Execution\Checkpoint;
 use Shahzad\AgenticGraph\Execution\CheckpointManager;
 use Shahzad\AgenticGraph\Execution\ExecutionMode;
@@ -84,11 +84,8 @@ function configureCheckpointCadenceTests(): void
 
 function checkpointNodesForExecution(string $executionId): array
 {
-    return DB::table('agenticgraph_checkpoints')
-        ->where('execution_id', $executionId)
-        ->orderBy('created_at')
-        ->pluck('current_node')
-        ->all();
+    // The order of the package (checkpoint_sequence): MySQL keeps created_at to the second, so it ties.
+    return array_column(app(StorageInterface::class)->listForExecution($executionId), 'node');
 }
 
 function registerCadenceBatchGraph(string $name): void

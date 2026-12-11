@@ -90,6 +90,7 @@ describe('state manager integration', function () {
         }
 
         $executionId = 'test-exec-'.uniqid();
+        executionRow($executionId);
 
         // Create test checkpoints directly in database
         $now = now();
@@ -127,6 +128,7 @@ describe('state manager integration', function () {
     it('rolls back to checkpoint', function () {
         $checkpointId = 'test-chk-'.uniqid();
         $executionId = 'test-exec-'.uniqid();
+        executionRow($executionId);
 
         // Create checkpoint in storage
         $checkpoint = new Checkpoint;
@@ -156,6 +158,7 @@ describe('state manager integration', function () {
     it('throws when checkpoint belongs to different execution', function () {
         $checkpointId = 'test-chk-'.uniqid();
         $executionId = 'correct-exec-'.uniqid();
+        executionRow($executionId);
         $wrongExecutionId = 'wrong-exec-'.uniqid();
 
         // Create checkpoint

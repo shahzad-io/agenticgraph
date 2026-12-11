@@ -61,6 +61,7 @@ describe('atomic checkpoint creation', function () {
 
     it('creates checkpoint and dispatches event atomically', function () {
         $executionId = 'integration-exec-'.uniqid();
+        executionRow($executionId);
         $checkpoint = createTestCheckpoint('node-a', ['step' => 1]);
 
         $id = $this->manager->save($executionId, $checkpoint);
@@ -81,6 +82,7 @@ describe('atomic checkpoint creation', function () {
 
     it('loads saved checkpoint correctly', function () {
         $executionId = 'integration-exec-'.uniqid();
+        executionRow($executionId);
         $checkpoint = createTestCheckpoint('node-b', ['data' => 'test-value']);
 
         $id = $this->manager->save($executionId, $checkpoint);
@@ -106,6 +108,7 @@ describe('atomic checkpoint creation', function () {
         );
 
         $executionId = 'integration-exec-'.uniqid();
+        executionRow($executionId);
         $this->createdCheckpointIds = [];
 
         // Node 1 - should skip
@@ -135,6 +138,7 @@ describe('atomic checkpoint creation', function () {
         );
 
         $executionId = 'integration-exec-'.uniqid();
+        executionRow($executionId);
         $checkpoint = createTestCheckpoint('node-large', ['data' => str_repeat('x', 200)]);
 
         expect(fn () => $manager->save($executionId, $checkpoint))
@@ -155,6 +159,7 @@ describe('atomic checkpoint creation', function () {
 
         $exec1 = 'exec-1-'.uniqid();
         $exec2 = 'exec-2-'.uniqid();
+        executionRow($exec1, $exec2);
         $this->createdCheckpointIds = [];
 
         // Both executions at node 1 - both skip
@@ -177,6 +182,7 @@ describe('atomic checkpoint creation', function () {
 
     it('deletes checkpoint successfully', function () {
         $executionId = 'integration-exec-'.uniqid();
+        executionRow($executionId);
         $checkpoint = createTestCheckpoint('node-delete', ['temp' => true]);
 
         $id = $this->manager->save($executionId, $checkpoint);
@@ -193,6 +199,7 @@ describe('atomic checkpoint creation', function () {
 
     it('lists checkpoints for graph', function () {
         $executionId = 'integration-exec-'.uniqid();
+        executionRow($executionId);
         $graphName = 'integration-test-graph';
         $this->createdCheckpointIds = [];
 
@@ -224,6 +231,7 @@ describe('checkpoint event data', function () {
 
     it('dispatches event with correct checkpoint data', function () {
         $executionId = 'integration-exec-'.uniqid();
+        executionRow($executionId);
         $checkpoint = createTestCheckpoint('specific-node', ['key' => 'value']);
 
         $id = $this->manager->save($executionId, $checkpoint);

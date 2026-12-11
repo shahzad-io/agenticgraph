@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.6.0 - 2026-12-11
+
+Core 0.6.0 adds conversation state across runs, state patches from tools, and a tool guard. Threads are opt in. Graphs without `thread()` run as in 0.5.1.
+
+### Added
+
+- **Threads.** Define a `ThreadSchema`, attach it with `GraphBuilder::thread()`, and pass a thread id to `run()`, `dispatch()`, `stream()`, or `broadcast()`. You can also use `ExecutionOptions::withThread()` or `agenticgraph:execute --thread=`. The `agenticgraph_threads` table stores state and its version. `AgenticGraph::threads()->get()` reads a snapshot, `forget()` deletes it, and `put($id, $schema, $state)` validates and writes state outside a run, for example to seed a test.
+- **State patches from tools.** A tool can return a `ToolReply` with text for the model and a `StatePatch` for the thread. Use `push('offers', $offer, keepLast: 10)` to keep the newest 10 items. `TerminalResult::reply()` accepts a patch as its third argument, and `LlmResponse::$patches` exposes the accepted patches. Use `forgetToolPatches()` before a second model call to drop patches collected so far in the current node attempt.
+- **Tool guard.** `LlmRequest::guardTools()` can refuse a tool call before its handler runs. The guard can see thread changes from earlier tools in the same attempt.
+- **Thread lifecycle.** `ThreadSaved` reports a committed change, and `ThreadPatchRejected` reports a rejected tool patch. A stale write raises `ThreadConflictException`. A schema violation can raise `ThreadSchemaException`. Trace spans include thread ids, versions, sizes, and field names where applicable.
+- **Retention and size.** `threads.max_bytes` defaults to 65,536. Set `threads.retention_days` and schedule `agenticgraph:threads:prune` to prune old threads.
+
+### Behavior changes
+
+- `ExecutionOptions::toArray()` emits `thread` only when set. Options stored by earlier versions still load.
+- Parallel joins in a threaded graph merge `thread` field by field. The stream wire contract remains v1.1.
+
+### Upgrade
+
+1. Require `agenticgraph/agenticgraph:^0.6`. Publish the migrations with `php artisan vendor:publish --tag=agenticgraph-migrations`, then run `php artisan migrate`. This adds one table.
+2. Restart queue workers, Horizon, Octane, and schedule workers after deploy. A 0.5 worker ignores the thread option on a queued run.
+3. Queue each chat turn in an app job guarded by `WithoutOverlapping($threadId)` on a shared cache store. Run the graph inside the job. For broadcast streaming, call `broadcast(..., async: false, thread: $threadId)` so the lock covers the whole run. Follow the [per-thread queue recipe](https://agenticgraph.dev/docs/threads#serialize-the-runs-of-one-thread).
+4. Allowlist final-state keys sent to clients. A threaded run includes `thread` and `_thread`. See [Upgrading to 0.6](https://agenticgraph.dev/docs/upgrading-to-0-6).
+
+### Database tests
+
+MySQL can reorder JSON object keys, and rows written in the same second can share a `created_at` value. In app tests, sort object keys before strict comparisons, preserve list order, and use the package's checkpoint sequence for checkpoint order. There is no extra MySQL upgrade step.
+
 ## 0.5.1 - 2026-11-29
 
 One fix. No migration, no config change, no public signature change.

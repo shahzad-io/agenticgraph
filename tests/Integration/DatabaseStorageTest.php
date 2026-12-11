@@ -7,6 +7,7 @@ use Shahzad\AgenticGraph\State\State;
 use Shahzad\AgenticGraph\Storage\DatabaseStorage;
 
 it('stores and retrieves checkpoint from database', function () {
+    executionRow('e');
     $storage = new DatabaseStorage;
     $c = new Checkpoint;
     $c->id = (string) Str::uuid();
@@ -23,6 +24,7 @@ it('stores and retrieves checkpoint from database', function () {
 });
 
 it('lists and deletes checkpoints', function () {
+    executionRow('e1', 'e2');
     $storage = new DatabaseStorage;
     $c1 = new Checkpoint;
     $c1->id = (string) Str::uuid();

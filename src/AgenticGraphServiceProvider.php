@@ -27,6 +27,7 @@ use Shahzad\AgenticGraph\Console\InterruptExpireCommand;
 use Shahzad\AgenticGraph\Console\ListGraphsCommand;
 use Shahzad\AgenticGraph\Console\ListPromptsCommand;
 use Shahzad\AgenticGraph\Console\SyncModelPricingCommand;
+use Shahzad\AgenticGraph\Console\ThreadsPruneCommand;
 use Shahzad\AgenticGraph\Console\VisualizeGraphCommand;
 use Shahzad\AgenticGraph\Contracts\InterruptHandlerInterface;
 use Shahzad\AgenticGraph\Contracts\InterruptServiceInterface;
@@ -67,6 +68,7 @@ use Shahzad\AgenticGraph\Streaming\StreamErrorHandler;
 use Shahzad\AgenticGraph\Streaming\StreamingExecutionCoordinator;
 use Shahzad\AgenticGraph\Streaming\StreamObserverFactory;
 use Shahzad\AgenticGraph\Streaming\StreamSinkFactory;
+use Shahzad\AgenticGraph\Threads\ThreadStore;
 use Shahzad\AgenticGraph\Tracing\Contracts\TracerExporter;
 use Shahzad\AgenticGraph\Tracing\ExecutionClockFactory;
 use Shahzad\AgenticGraph\Tracing\Exporters\FileExporter;
@@ -109,6 +111,7 @@ class AgenticGraphServiceProvider extends PackageServiceProvider
             ->hasMigration('zzzz_add_stream_columns_to_agenticgraph_executions_table')
             ->hasMigration('zzzz_create_agenticgraph_batch_results_table')
             ->hasMigration('zzzz_add_end_marker_to_agenticgraph_executions_table')
+            ->hasMigration('zzzz_create_agenticgraph_threads_table')
             ->hasCommand(AgenticGraphCommand::class)
             ->hasCommand(ListGraphsCommand::class)
             ->hasCommand(VisualizeGraphCommand::class)
@@ -121,6 +124,7 @@ class AgenticGraphServiceProvider extends PackageServiceProvider
             ->hasCommand(InterruptExpireCommand::class)
             ->hasCommand(ExecutionsExpireCommand::class)
             ->hasCommand(ExecutionsPruneCommand::class)
+            ->hasCommand(ThreadsPruneCommand::class)
             ->hasCommand(SyncModelPricingCommand::class)
             ->hasCommand(ListPromptsCommand::class);
     }
@@ -157,6 +161,8 @@ class AgenticGraphServiceProvider extends PackageServiceProvider
         $this->app->singleton(GraphRegistry::class, function () {
             return new GraphRegistry;
         });
+
+        $this->app->singleton(ThreadStore::class);
 
         // Register tracer exporters (open-core: contract + pulse premium + OSS fallbacks)
         $this->app->singleton(PulseExporter::class, fn () => new PulseExporter);

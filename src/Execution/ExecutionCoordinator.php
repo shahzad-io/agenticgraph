@@ -34,6 +34,7 @@ use Shahzad\AgenticGraph\Streaming\StreamHandle;
 use Shahzad\AgenticGraph\Streaming\StreamingExecutionCoordinator;
 use Shahzad\AgenticGraph\Streaming\StreamOptions;
 use Shahzad\AgenticGraph\Streaming\StreamResumePayload;
+use Shahzad\AgenticGraph\Threads\ThreadSession;
 use Shahzad\AgenticGraph\Tracing\Instrumentation\HttpClientInstrumentation;
 use Shahzad\AgenticGraph\Tracing\TraceContext;
 use Shahzad\AgenticGraph\Tracing\TraceTime;
@@ -132,6 +133,7 @@ class ExecutionCoordinator
         ?string $executionId = null
     ): StateContract {
         $state->validate();
+        $state = ThreadSession::open($graph, $state, $options->thread); // before any row is written
 
         $executionId = ExecutionId::resolve($executionId);
         // The scope takes over a trace the caller has bound, and its exit forgets it.
@@ -205,7 +207,7 @@ class ExecutionCoordinator
                         $nodeResult['inputState'],
                         $state,
                         $nodeResult['duration'],
-                        ['node_type' => $nodeResult['node']::class, 'attempt' => $nodeResult['attempt'], 'attempt_of' => $nodeResult['attemptOf']],
+                        ['node_type' => $nodeResult['node']::class, 'attempt' => $nodeResult['attempt'], 'attempt_of' => $nodeResult['attemptOf'], ...$nodeResult['metadata']],
                         $spanId,
                         $nodeResult['startedAt'],
                         $nodeResult['parentSpanId'] ?? null
@@ -270,9 +272,7 @@ class ExecutionCoordinator
 
             $duration = microtime(true) - $start;
             if (! $interrupted && ! $state->hasInterrupt()) {
-                if (! ExecutionRepository::withEndMarker($executionId, RunEndMarker::replay($traceContext->getRootSpanId()), fn () => $this->repo->completed($executionId, State::toStoragePayload($state), $duration))) {
-                    throw new ExecutionEndedException($executionId); // Ended elsewhere, for example expired.
-                }
+                $this->storeCompletion($graph, $executionId, $state, $duration, $traceContext);
                 $completedAt = \DateTimeImmutable::createFromFormat('U.u', sprintf('%.6F', microtime(true))) ?: new \DateTimeImmutable;
                 $completionError = RunEndEvent::fire(new GraphExecutionCompleted($executionId, $graph->name, $state, $completedAt, $duration, [], $traceContext->getRootSpanId()), $this->events);
             }
@@ -454,6 +454,7 @@ class ExecutionCoordinator
         ExecutionOptions $options = new ExecutionOptions(ExecutionMode::ASYNC, StreamingMode::NONE)
     ): string {
         $state->validate();
+        ThreadSession::assertStartable($graph, $state, $options->thread); // the thread itself is read when the job starts
 
         $executionId = ExecutionId::generate();
         $scope = $this->contextManager->enter($executionId, $graph->name, $options, null, $graph);
@@ -639,7 +640,7 @@ class ExecutionCoordinator
                         $nodeResult['inputState'],
                         $state,
                         $nodeResult['duration'],
-                        ['node_type' => $nodeResult['node']::class, 'attempt' => $nodeResult['attempt'], 'attempt_of' => $nodeResult['attemptOf']],
+                        ['node_type' => $nodeResult['node']::class, 'attempt' => $nodeResult['attempt'], 'attempt_of' => $nodeResult['attemptOf'], ...$nodeResult['metadata']],
                         $nodeResult['spanId'],
                         $nodeResult['startedAt'],
                         $nodeResult['parentSpanId'] ?? null
@@ -693,9 +694,7 @@ class ExecutionCoordinator
             if (! $interrupted && ! $state->hasInterrupt()) {
                 $segmentEnd = microtime(true);
                 $duration = $segmentEnd - $segmentStart;
-                if (! ExecutionRepository::withEndMarker($executionId, RunEndMarker::replay($traceContext->getRootSpanId()), fn () => $this->repo->completed($executionId, State::toStoragePayload($state), $duration))) {
-                    throw new ExecutionEndedException($executionId); // Ended elsewhere, for example expired.
-                }
+                $this->storeCompletion($graph, $executionId, $state, $duration, $traceContext);
                 $completionError = RunEndEvent::fire(new GraphExecutionCompleted($executionId, $graph->name, $state, TraceTime::fromMicrotime($segmentEnd), $duration, [], $traceContext->getRootSpanId()), $this->events);
             }
 
@@ -732,6 +731,9 @@ class ExecutionCoordinator
      */
     public function executeUntil(Graph $graph, StateContract $state, callable $predicate): array
     {
+        if ($graph->threadSchema !== null) {
+            throw new \LogicException("executeUntil() cannot run graph '{$graph->name}': it has a thread schema, and this method never ends the run, so the thread could not be saved. Use run().");
+        }
         $state->validate();
 
         $executionId = ExecutionId::generate();
@@ -757,7 +759,7 @@ class ExecutionCoordinator
                         $nodeResult['inputState'],
                         $state,
                         $nodeResult['duration'],
-                        ['node_type' => $nodeResult['node']::class, 'attempt' => $nodeResult['attempt'], 'attempt_of' => $nodeResult['attemptOf']],
+                        ['node_type' => $nodeResult['node']::class, 'attempt' => $nodeResult['attempt'], 'attempt_of' => $nodeResult['attemptOf'], ...$nodeResult['metadata']],
                         $nodeResult['spanId'],
                         $nodeResult['startedAt'],
                         $nodeResult['parentSpanId'] ?? null
@@ -844,7 +846,8 @@ class ExecutionCoordinator
      *     startedAt: \DateTimeImmutable,
      *     parentSpanId: string|null,
      *     attempt: int,
-     *     attemptOf: string|null
+     *     attemptOf: string|null,
+     *     metadata: array{patched?: int}
      * }
      */
     public function executeNode(Graph $graph, string $executionId, string $nodeName, StateContract $state, ?string $parentSpanId = null): array
@@ -886,12 +889,30 @@ class ExecutionCoordinator
             'parentSpanId' => $effectiveParentSpanId,
             'attempt' => $attempt['attempt'] ?? 1,
             'attemptOf' => $attempt['attemptOf'] ?? $spanId,
+            'metadata' => $pipeline->completionMetadata(),
         ];
     }
 
     public function streamContext(): ?StreamContext
     {
         return $this->streamingCoordinator->streamContext();
+    }
+
+    /**
+     * Stores the end of a run that ended well. For a graph with a thread schema the thread is saved in the same
+     * transaction: a conflict or a schema error throws from here, the run row stays running, and the caller's catch ends
+     * the run as failed. ThreadSaved goes out after the commit.
+     *
+     * @throws ExecutionEndedException when the run ended elsewhere (the thread is not saved then)
+     */
+    private function storeCompletion(Graph $graph, string $executionId, StateContract $state, float $duration, TraceContext $traceContext): void
+    {
+        $thread = ThreadSession::forEnd($graph, $state, $executionId);
+        $commit = $thread === null ? null : $thread->commit(...);
+        if (! ExecutionRepository::withEndMarker($executionId, RunEndMarker::replay($traceContext->getRootSpanId()), fn () => $this->repo->completed($executionId, State::toStoragePayload($state), $duration, $commit))) {
+            throw new ExecutionEndedException($executionId); // Ended elsewhere, for example expired.
+        }
+        $thread?->announce($this->events);
     }
 
     private function enterScope(

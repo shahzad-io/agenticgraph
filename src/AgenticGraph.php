@@ -23,6 +23,7 @@ use Shahzad\AgenticGraph\Execution\StreamingMode;
 use Shahzad\AgenticGraph\Graph\Graph;
 use Shahzad\AgenticGraph\Graph\GraphBuilder;
 use Shahzad\AgenticGraph\Graph\GraphRegistry;
+use Shahzad\AgenticGraph\Threads\ThreadStore;
 
 class AgenticGraph
 {
@@ -59,6 +60,14 @@ class AgenticGraph
         return app(GraphRegistry::class);
     }
 
+    /**
+     * Read and delete conversation threads outside a run: get($id) and forget($id). put($id, $schema, $state) writes one, for tests.
+     */
+    public function threads(): ThreadStore
+    {
+        return app(ThreadStore::class);
+    }
+
     public function executor(): GraphExecutor
     {
         return app(GraphExecutor::class);
@@ -93,25 +102,35 @@ class AgenticGraph
         return $this->executor()->executeWithOptions($graph, $state, $options);
     }
 
-    public function run(string $name, StateContract $state): ExecutionHandle
+    /**
+     * @param  string|null  $thread  the conversation thread to load and save, for a graph that has GraphBuilder::thread().
+     *                               The app must check that the visitor owns it: the core never takes an id from HTTP.
+     */
+    public function run(string $name, StateContract $state, ?string $thread = null): ExecutionHandle
     {
         return $this->execute($name, $state, new ExecutionOptions(
             mode: ExecutionMode::SYNC,
             streaming: StreamingMode::NONE,
+            thread: $thread,
         ));
     }
 
-    public function dispatch(string $name, StateContract $state): ExecutionHandle
+    /**
+     * @param  string|null  $thread  as for run(). The id and the graph are checked now; the thread is read when the job starts.
+     */
+    public function dispatch(string $name, StateContract $state, ?string $thread = null): ExecutionHandle
     {
         return $this->execute($name, $state, new ExecutionOptions(
             mode: ExecutionMode::ASYNC,
             streaming: StreamingMode::NONE,
+            thread: $thread,
         ));
     }
 
     /**
      * @param  list<string>|null  $nodes
      * @param  list<string>|null  $events
+     * @param  string|null  $thread  as for run(). With $inline false the thread is read when the job starts.
      */
     public function stream(
         string $name,
@@ -119,10 +138,12 @@ class AgenticGraph
         ?array $nodes = null,
         ?array $events = null,
         bool $inline = false,
+        ?string $thread = null,
     ): ExecutionHandle {
         $options = new ExecutionOptions(
             mode: $inline ? ExecutionMode::SYNC : ExecutionMode::ASYNC,
             streaming: $inline ? StreamingMode::ITERATOR : StreamingMode::SSE,
+            thread: $thread,
         );
 
         if ($nodes !== null) {
@@ -138,6 +159,7 @@ class AgenticGraph
     /**
      * @param  list<string>|null  $nodes
      * @param  list<string>|null  $events
+     * @param  string|null  $thread  as for run(). With $async true the thread is read when the job starts.
      */
     public function broadcast(
         string $name,
@@ -145,10 +167,12 @@ class AgenticGraph
         ?array $nodes = null,
         ?array $events = null,
         bool $async = true,
+        ?string $thread = null,
     ): ExecutionHandle {
         $options = new ExecutionOptions(
             mode: $async ? ExecutionMode::ASYNC : ExecutionMode::SYNC,
             streaming: StreamingMode::BROADCAST,
+            thread: $thread,
         );
 
         if ($nodes !== null) {
