@@ -138,7 +138,7 @@ it('drops the patches of a first model run with forgetToolPatches() and applies 
 
     $final = AgenticGraph::run('fx-tp-rerun', new State, thread: 'conv-1')->getFinalState();
 
-    expect(fxThreadState('conv-1'))->toEqual(['goal' => 'none', 'pending' => null, 'offers' => ['a'], 'ticket_ref' => null, 'stall' => 0])
+    expect(sortedKeys(fxThreadState('conv-1')))->toBe(sortedKeys(['goal' => 'none', 'pending' => null, 'offers' => ['a'], 'ticket_ref' => null, 'stall' => 0]))
         ->and($final->get('reply'))->toBe('Kept.');
 });
 

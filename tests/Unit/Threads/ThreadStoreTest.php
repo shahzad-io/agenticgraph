@@ -145,10 +145,10 @@ it('puts a thread outside a run: defaults filled, schema checked, version as a s
     $first = AgenticGraph::threads()->put('t1', TstThread::class, ['goal' => 'refund']);
     $second = AgenticGraph::threads()->put('t1', TstThread::class, ['goal' => 'login', 'stall' => 2]);
 
-    expect([$first->version, $first->state, $first->schema, $first->schemaVersion])->toEqual([1, ['goal' => 'refund', 'stall' => 0], TstThread::class, 2])
-        ->and([$second->version, $second->state])->toEqual([2, ['goal' => 'login', 'stall' => 2]])
+    expect([$first->version, sortedKeys($first->state), $first->schema, $first->schemaVersion])->toBe([1, sortedKeys(['goal' => 'refund', 'stall' => 0]), TstThread::class, 2])
+        ->and([$second->version, sortedKeys($second->state)])->toBe([2, sortedKeys(['goal' => 'login', 'stall' => 2])])
         ->and(AgenticGraph::threads()->put('t1', TstThread::class, ['goal' => 'login', 'stall' => 2])->version)->toBe(2)
-        ->and(tstStore()->get('t1')->state)->toEqual(['goal' => 'login', 'stall' => 2]);
+        ->and(sortedKeys(tstStore()->get('t1')->state))->toBe(sortedKeys(['goal' => 'login', 'stall' => 2]));
 });
 
 it('refuses to put a thread that breaks the schema, and writes nothing', function () {
